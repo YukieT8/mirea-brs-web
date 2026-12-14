@@ -1,0 +1,677 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>МИРЭА // СДО и БРС Трекер</title>
+    <style>
+        :root {
+            --bg-primary: #000000;
+            --bg-card: #0b0b0b;
+            --bg-elevated: #141414;
+            --border-color: #222222;
+            --text-main: #f5f5f5;
+            --text-muted: #888888;
+            --accent-green: #00e676;
+            --accent-green-bg: rgba(0, 230, 118, 0.1);
+            --accent-red: #ff3b30;
+            --accent-red-bg: rgba(255, 59, 48, 0.1);
+            --accent-amber: #ffab00;
+            --accent-amber-bg: rgba(255, 171, 0, 0.1);
+            --accent-white: #ffffff;
+            --font-mono: 'JetBrains Mono', 'Fira Code', monospace;
+            --font-sans: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            background-color: var(--bg-primary);
+            color: var(--text-main);
+            font-family: var(--font-sans);
+            line-height: 1.5;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 24px 16px;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 980px;
+        }
+
+        header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding-bottom: 24px;
+            border-bottom: 1px solid var(--border-color);
+            margin-bottom: 32px;
+        }
+
+        .logo {
+            font-family: var(--font-mono);
+            font-size: 1.1rem;
+            font-weight: 700;
+            letter-spacing: -0.5px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .logo-dot {
+            width: 8px;
+            height: 8px;
+            background-color: var(--accent-white);
+            border-radius: 50%;
+            display: inline-block;
+        }
+
+        .logout-btn {
+            background: transparent;
+            border: 1px solid var(--border-color);
+            color: var(--text-muted);
+            padding: 6px 14px;
+            border-radius: 6px;
+            font-size: 0.85rem;
+            cursor: pointer;
+            transition: all 0.2s;
+            display: none;
+        }
+
+        .logout-btn:hover {
+            border-color: var(--text-main);
+            color: var(--text-main);
+        }
+
+        .auth-wrapper {
+            max-width: 420px;
+            margin: 40px auto;
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 32px;
+        }
+
+        .auth-title {
+            font-size: 1.4rem;
+            font-weight: 600;
+            margin-bottom: 8px;
+        }
+
+        .auth-subtitle {
+            color: var(--text-muted);
+            font-size: 0.9rem;
+            margin-bottom: 24px;
+        }
+
+        .form-group {
+            margin-bottom: 16px;
+        }
+
+        label {
+            display: block;
+            font-size: 0.8rem;
+            color: var(--text-muted);
+            margin-bottom: 6px;
+            font-family: var(--font-mono);
+        }
+
+        input {
+            width: 100%;
+            background: var(--bg-elevated);
+            border: 1px solid var(--border-color);
+            color: var(--text-main);
+            padding: 12px 14px;
+            border-radius: 8px;
+            font-size: 0.95rem;
+            outline: none;
+            transition: border-color 0.2s;
+        }
+
+        input:focus {
+            border-color: var(--accent-white);
+        }
+
+        .btn {
+            width: 100%;
+            padding: 12px;
+            border-radius: 8px;
+            font-size: 0.95rem;
+            font-weight: 600;
+            cursor: pointer;
+            border: none;
+            transition: opacity 0.2s, transform 0.1s;
+        }
+
+        .btn:active {
+            transform: scale(0.99);
+        }
+
+        .btn-primary {
+            background: var(--accent-white);
+            color: var(--bg-primary);
+            margin-top: 8px;
+        }
+
+        .btn-primary:hover {
+            opacity: 0.9;
+        }
+
+        .btn-secondary {
+            background: transparent;
+            border: 1px solid var(--border-color);
+            color: var(--text-muted);
+            margin-top: 12px;
+            font-size: 0.85rem;
+        }
+
+        .btn-secondary:hover {
+            color: var(--text-main);
+            border-color: #444;
+        }
+
+        .error-msg {
+            color: var(--accent-red);
+            font-size: 0.85rem;
+            margin-top: 12px;
+            display: none;
+            text-align: center;
+        }
+
+        .dashboard {
+            display: none;
+        }
+
+        .student-meta {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 20px 24px;
+            margin-bottom: 24px;
+            gap: 16px;
+        }
+
+        .student-info h2 {
+            font-size: 1.2rem;
+            font-weight: 600;
+        }
+
+        .student-info p {
+            color: var(--text-muted);
+            font-size: 0.85rem;
+            font-family: var(--font-mono);
+        }
+
+        .summary-stats {
+            display: flex;
+            gap: 28px;
+        }
+
+        .stat-box {
+            text-align: right;
+        }
+
+        .stat-value {
+            font-family: var(--font-mono);
+            font-size: 1.3rem;
+            font-weight: 700;
+        }
+
+        .stat-label {
+            font-size: 0.75rem;
+            color: var(--text-muted);
+            text-transform: uppercase;
+        }
+
+        .subjects-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(450px, 1fr));
+            gap: 16px;
+        }
+
+        @media (max-width: 520px) {
+            .subjects-grid {
+                grid-template-columns: 1fr;
+            }
+            .stat-box {
+                text-align: left;
+            }
+        }
+
+        .subject-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            gap: 16px;
+            transition: border-color 0.2s;
+        }
+
+        .subject-card:hover {
+            border-color: #333;
+        }
+
+        .card-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            gap: 10px;
+        }
+
+        .subject-title {
+            font-size: 1rem;
+            font-weight: 600;
+            line-height: 1.35;
+        }
+
+        .subject-type {
+            font-family: var(--font-mono);
+            font-size: 0.75rem;
+            color: var(--text-muted);
+            margin-top: 4px;
+        }
+
+        .badges-group {
+            display: flex;
+            flex-direction: column;
+            align-items: flex-end;
+            gap: 6px;
+            flex-shrink: 0;
+        }
+
+        .status-badge {
+            font-family: var(--font-mono);
+            font-size: 0.72rem;
+            font-weight: 700;
+            padding: 4px 10px;
+            border-radius: 6px;
+            white-space: nowrap;
+            letter-spacing: 0.4px;
+        }
+
+        .status-admitted {
+            color: var(--accent-green);
+            background: var(--accent-green-bg);
+            border: 1px solid rgba(0, 230, 118, 0.35);
+        }
+
+        .status-denied {
+            color: var(--accent-red);
+            background: var(--accent-red-bg);
+            border: 1px solid rgba(255, 59, 48, 0.35);
+        }
+
+        .status-auto-yes {
+            color: var(--accent-green);
+            background: var(--accent-green-bg);
+            border: 1px solid rgba(0, 230, 118, 0.35);
+        }
+
+        .status-auto-no {
+            color: var(--accent-amber);
+            background: var(--accent-amber-bg);
+            border: 1px solid rgba(255, 171, 0, 0.3);
+        }
+
+        .metrics-block {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .metric-row {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .metric-header {
+            display: flex;
+            justify-content: space-between;
+            font-family: var(--font-mono);
+            font-size: 0.82rem;
+        }
+
+        .progress-bar-bg {
+            width: 100%;
+            height: 8px;
+            background: var(--bg-elevated);
+            border-radius: 4px;
+            overflow: hidden;
+            position: relative;
+        }
+
+        .threshold-marker {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            width: 2px;
+            background: #ffffff;
+            z-index: 2;
+            opacity: 0.65;
+        }
+
+        .progress-bar-fill {
+            height: 100%;
+            border-radius: 4px;
+            transition: width 0.5s ease;
+        }
+
+        .fill-green {
+            background: var(--accent-green);
+        }
+
+        .fill-red {
+            background: var(--accent-red);
+        }
+
+        .fill-amber {
+            background: var(--accent-amber);
+        }
+
+        .card-footer {
+            padding-top: 12px;
+            border-top: 1px solid var(--border-color);
+            font-size: 0.83rem;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .footer-line {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .remaining-text {
+            color: var(--text-muted);
+        }
+
+        .remaining-highlight {
+            font-family: var(--font-mono);
+            font-weight: 600;
+            text-align: right;
+        }
+
+        .loader {
+            display: none;
+            text-align: center;
+            padding: 40px;
+            font-family: var(--font-mono);
+            color: var(--text-muted);
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <header>
+        <div class="logo">
+            <span class="logo-dot"></span>
+            <span>МИРЭА // СДО И БРС КОНТРОЛЬ</span>
+        </div>
+        <button id="logoutBtn" class="logout-btn" onclick="logout()">Выйти из ЛК</button>
+    </header>
+
+    <div id="authScreen" class="auth-wrapper">
+        <h1 class="auth-title">Вход в ЛК МИРЭА</h1>
+        <p class="auth-subtitle">Проверка допуска по СДО (от 75%) и условий автомата (СДО от 75% и баллы от 40).</p>
+        
+        <form id="loginForm" onsubmit="handleLogin(event)">
+            <div class="form-group">
+                <label for="loginInput">ЛОГИН (ПОЧТА @EDU.MIREA.RU)</label>
+                <input type="text" id="loginInput" placeholder="ivanov.i.i@edu.mirea.ru" required>
+            </div>
+            <div class="form-group">
+                <label for="passwordInput">ПАРОЛЬ</label>
+                <input type="password" id="passwordInput" placeholder="••••••••••••" required>
+            </div>
+            <button type="submit" class="btn btn-primary" id="submitBtn">Проверить допуск и автомат</button>
+        </form>
+
+        <button type="button" class="btn btn-secondary" onclick="loadDemoData()">Запустить Демо-режим (без сервера)</button>
+        <div id="errorMsg" class="error-msg"></div>
+    </div>
+
+    <div id="loader" class="loader">
+        Синхронизация с lk.mirea.ru и СДО...
+    </div>
+
+    <div id="dashboardScreen" class="dashboard">
+        <div class="student-meta">
+            <div class="student-info">
+                <h2 id="studentName">Студент РТУ МИРЭА</h2>
+                <p id="studentGroup">Группа: БББО-13-26 • Семестр</p>
+            </div>
+            <div class="summary-stats">
+                <div class="stat-box">
+                    <div class="stat-value" id="admittedCount" style="color: var(--accent-green);">0/0</div>
+                    <div class="stat-label">Допуск (СДО ≥ 75%)</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-value" id="autoCount" style="color: var(--accent-white);">0/0</div>
+                    <div class="stat-label">Автомат (≥75% и ≥40 б.)</div>
+                </div>
+            </div>
+        </div>
+
+        <div id="subjectsGrid" class="subjects-grid"></div>
+    </div>
+</div>
+
+<script>
+    const API_BASE_URL = "https://your-mirea-brs-api.onrender.com";
+
+    async function handleLogin(e) {
+        e.preventDefault();
+        const login = document.getElementById('loginInput').value.trim();
+        const password = document.getElementById('passwordInput').value;
+        const errorMsg = document.getElementById('errorMsg');
+        
+        errorMsg.style.display = 'none';
+        document.getElementById('authScreen').style.display = 'none';
+        document.getElementById('loader').style.display = 'block';
+
+        try {
+            const response = await fetch(`${API_BASE_URL}/api/brs`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ login, password })
+            });
+
+            const data = await response.json();
+
+            if (!response.ok) {
+                throw new Error(data.detail || 'Ошибка авторизации в ЛК МИРЭА');
+            }
+
+            renderDashboard(data);
+        } catch (err) {
+            document.getElementById('loader').style.display = 'none';
+            document.getElementById('authScreen').style.display = 'block';
+            errorMsg.textContent = err.message;
+            errorMsg.style.display = 'block';
+        }
+    }
+
+    function loadDemoData() {
+        const mockData = {
+            student_name: "Зайцев Вячеслав",
+            group: "БББО-13-26",
+            semester: "Семестр 1",
+            subjects: [
+                {
+                    name: "Стандарты информационной безопасности",
+                    control_type: "Экзамен",
+                    sdo_percent: 88.0,
+                    current_points: 46.5
+                },
+                {
+                    name: "Физика",
+                    control_type: "Экзамен",
+                    sdo_percent: 62.5,
+                    current_points: 42.0
+                },
+                {
+                    name: "Основы кибергигиены",
+                    control_type: "Зачет",
+                    sdo_percent: 80.0,
+                    current_points: 34.0
+                },
+                {
+                    name: "История России",
+                    control_type: "Зачет с оценкой",
+                    sdo_percent: 75.0,
+                    current_points: 40.0
+                },
+                {
+                    name: "Иностранный язык (инженерный)",
+                    control_type: "Зачет",
+                    sdo_percent: 50.0,
+                    current_points: 21.0
+                }
+            ]
+        };
+        renderDashboard(mockData);
+    }
+
+    function renderDashboard(data) {
+        document.getElementById('authScreen').style.display = 'none';
+        document.getElementById('loader').style.display = 'none';
+        document.getElementById('dashboardScreen').style.display = 'block';
+        document.getElementById('logoutBtn').style.display = 'block';
+
+        document.getElementById('studentName').textContent = data.student_name;
+        document.getElementById('studentGroup').textContent = `Группа: ${data.group} • ${data.semester}`;
+
+        const grid = document.getElementById('subjectsGrid');
+        grid.innerHTML = '';
+
+        let admittedTotal = 0;
+        let autoTotal = 0;
+
+        data.subjects.forEach(subj => {
+            const sdo = Number(subj.sdo_percent) || 0;
+            const points = Number(subj.current_points) || 0;
+
+            // Условие 1: допуск к зачету/экзамену (СДО >= 75%)
+            const isAdmitted = sdo >= 75.0;
+            // Условие 2: автомат (СДО >= 75% И баллы >= 40)
+            const hasEnoughPoints = points >= 40.0;
+            const isAuto = isAdmitted && hasEnoughPoints;
+
+            if (isAdmitted) admittedTotal++;
+            if (isAuto) autoTotal++;
+
+            const controlLabel = (subj.control_type || "Контроль").toUpperCase();
+            const admitBadgeText = isAdmitted
+                ? `ДОПУЩЕН (${controlLabel})`
+                : `НЕ ДОПУЩЕН (${controlLabel})`;
+            const admitBadgeClass = isAdmitted ? 'status-admitted' : 'status-denied';
+
+            const autoBadgeText = isAuto
+                ? `АВТОМАТ`
+                : `БЕЗ АВТОМАТА`;
+            const autoBadgeClass = isAuto ? 'status-auto-yes' : 'status-auto-no';
+
+            const sdoBarWidth = Math.min(100, Math.max(0, sdo));
+            const sdoFillClass = isAdmitted ? 'fill-green' : 'fill-red';
+
+            // Шкала баллов: 100 баллов максимум, маркер 40 баллов на 40% ширины
+            const pointsBarWidth = Math.min(100, Math.max(0, points));
+            const pointsFillClass = hasEnoughPoints ? 'fill-green' : 'fill-amber';
+
+            const needSdo = Math.max(0, 75.0 - sdo);
+            const needPoints = Math.max(0, 40.0 - points);
+
+            let admitDetailHtml = isAdmitted
+                ? `<span class="remaining-text">Допуск (${subj.control_type}):</span><span class="remaining-highlight" style="color: var(--accent-green);">СДО ≥ 75% выполнено</span>`
+                : `<span class="remaining-text">Для допуска к ${subj.control_type.toLowerCase()} нужно СДО:</span><span class="remaining-highlight" style="color: var(--accent-red);">еще ${needSdo.toFixed(1)}%</span>`;
+
+            let autoDetailHtml = "";
+            if (isAuto) {
+                autoDetailHtml = `<span class="remaining-text">Условия автомата:</span><span class="remaining-highlight" style="color: var(--accent-green);">СДО ≥ 75% и баллы ≥ 40</span>`;
+            } else if (isAdmitted && !hasEnoughPoints) {
+                autoDetailHtml = `<span class="remaining-text">До автомата не хватает баллов:</span><span class="remaining-highlight" style="color: var(--accent-amber);">${needPoints.toFixed(1)} б. (нужно 40)</span>`;
+            } else if (!isAdmitted && hasEnoughPoints) {
+                autoDetailHtml = `<span class="remaining-text">Баллы ≥ 40 есть, но для автомата нужно СДО:</span><span class="remaining-highlight" style="color: var(--accent-red);">еще ${needSdo.toFixed(1)}%</span>`;
+            } else {
+                autoDetailHtml = `<span class="remaining-text">Для автомата нужно:</span><span class="remaining-highlight" style="color: var(--accent-red);">+${needSdo.toFixed(1)}% СДО и +${needPoints.toFixed(1)} б.</span>`;
+            }
+
+            const card = document.createElement('div');
+            card.className = 'subject-card';
+            card.innerHTML = `
+                <div class="card-top">
+                    <div>
+                        <div class="subject-title">${subj.name}</div>
+                        <div class="subject-type">Форма контроля: ${subj.control_type}</div>
+                    </div>
+                    <div class="badges-group">
+                        <div class="status-badge ${admitBadgeClass}">${admitBadgeText}</div>
+                        <div class="status-badge ${autoBadgeClass}">${autoBadgeText}</div>
+                    </div>
+                </div>
+
+                <div class="metrics-block">
+                    <div class="metric-row">
+                        <div class="metric-header">
+                            <span>СДО (порог допуска: 75%)</span>
+                            <span><strong>${sdo.toFixed(1)}%</strong></span>
+                        </div>
+                        <div class="progress-bar-bg" title="Белая черта — порог 75% в СДО">
+                            <div class="threshold-marker" style="left: 75%;"></div>
+                            <div class="progress-bar-fill ${sdoFillClass}" style="width: ${sdoBarWidth}%"></div>
+                        </div>
+                    </div>
+
+                    <div class="metric-row">
+                        <div class="metric-header">
+                            <span>Баллы (порог автомата: 40)</span>
+                            <span><strong>${points.toFixed(1)} б.</strong></span>
+                        </div>
+                        <div class="progress-bar-bg" title="Белая черта — порог 40 баллов для автомата">
+                            <div class="threshold-marker" style="left: 40%;"></div>
+                            <div class="progress-bar-fill ${pointsFillClass}" style="width: ${pointsBarWidth}%"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="card-footer">
+                    <div class="footer-line">${admitDetailHtml}</div>
+                    <div class="footer-line">${autoDetailHtml}</div>
+                </div>
+            `;
+            grid.appendChild(card);
+        });
+
+        document.getElementById('admittedCount').textContent = `${admittedTotal} / ${data.subjects.length}`;
+        document.getElementById('autoCount').textContent = `${autoTotal} / ${data.subjects.length}`;
+    }
+
+    function logout() {
+        document.getElementById('dashboardScreen').style.display = 'none';
+        document.getElementById('logoutBtn').style.display = 'none';
+        document.getElementById('authScreen').style.display = 'block';
+        document.getElementById('passwordInput').value = '';
+    }
+</script>
+
+</body>
+</html>
