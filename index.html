@@ -1,3 +1,1370 @@
+ Gemini
+Новый чат
+Библиотека
+Запланировано
+Учащиеся
+Ещё
+Новый блокнот
+Untitled notebook
+МИРЭА БРС Трекер
+Создание презентации по ИБ
+Разбор материалов по процессу 193-х
+Память и история диалогов
+Сокращение описания грантового проекта
+Конспект по стандартам ИБ
+Решение предела по правилу Лопиталя
+The Secret Coca-Cola Formula
+Решение упражнений по английской грамматике
+Пустые строки в таблицах
+Краткий пересказ и схемы
+Построение графиков по таблице
+Законы тяготения и гравитационное поле
+Построение графиков лабораторной работы
+Приложение расписания пар и ДЗ
+Нацпроект «Сон-Капитал»
+Эпоха дворцовых переворотов в России
+Ответы по теме Нобелевская премия и Тьюринг
+Пустой нумерованный список
+Задача о возрасте мамы и дочки
+Создание личного расширения браузера
+Поиск маршрута до Преображенской
+Поиск заданий
+Идентичность русской цивилизации
+Театральный постер по учебнику Малько
+Жизнь и быт дворовых крепостных
+Исследование функции на экстремумы
+Ответы по разделу Technology or Magic
+Зацензуривание глаз с сохранением носа
+Клинический анализ портрета Екатерины II
+Добавление информации в документ
+Размышления о русском языке
+История
+Амстердам, Нидерланды По IP-адресу
+Чат с Gemini
+
+Вот
+
+На скриншоте отлично видно, что pulse.mirea.ru работает не через обычный HTML или REST JSON, а через grpc-web (fetch, тип grpc-web)
+.   
+изображение.png
+
+Самые важные запросы для нашей задачи в самом низу списка:
+
+    GetStudentTermPlansWithDisciplines (размер 101,86 кБ) — здесь лежат учебные планы семестра и список дисциплин
+    .
+
+    GetAttendancesAndLRSByDisciplinesIds (размер 15,51 кБ) — здесь тянутся данные по посещаемости и LRS / СДО по ID дисциплин
+    .
+
+    GetMeInfo и GetStudentsOfHuman — данные профиля и студента/группы
+    .
+    изображение.png
+
+Важный нюанс по grpc-web и авторизации
+
+grpc-web кодирует тело запроса и ответа в бинарный формат Protobuf (часто поверх application/grpc-web или application/grpc-web-text), плюс авторизация на pulse.mirea.ru держится на куках/токене сессии браузера, а не на простой POST-форме с логином/паролем.
+
+Чтобы быстро вытащить реальные значения и проверить структуру ответа:
+
+    Кликни в DevTools по GetStudentTermPlansWithDisciplines, затем перейди во вкладку Headers (Заголовки) — посмотри точный URL пути (например, /api/... или ...GetStudentTermPlansWithDisciplines), заголовки авторизации (Cookie, Authorization и т.п.) и Payload (Данные запроса).
+
+    Открой вкладку Response (Ответ) — даже без .proto-схемы в ответе часто просматриваются читаемые строки (названия предметов, коды, числа), либо можно декодировать base64/protobuf-фреймы.
+
+Список правок
+
+    В main.py сохранены старые эндпоинты (/ и /api/brs) и добавлен новый эндпоинт /api/pulse/grpc-proxy, который проксирует grpc-web запросы к pulse.mirea.ru с передачей кук/заголовков сессии и пытается извлечь читаемые строки/числа из ответа для быстрой диагностики.
+
+    Старая логика парсинга и форматы ответов не удалены.
+
+Полный код main.py (бэкенд)
+Python
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import httpx
+from bs4 import BeautifulSoup
+import re
+import base64
+
+app = FastAPI(title="MIREA Pulse Merged Disciplines API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+PULSE_BASE_URL = "https://pulse.mirea.ru"
+PULSE_URL = "https://pulse.mirea.ru/services/merged-disciplines"
+
+
+class AuthRequest(BaseModel):
+    login: str
+    password: str
+
+
+class GrpcProxyRequest(BaseModel):
+    endpoint_path: str
+    body_b64: str = ""
+    cookie: str = ""
+    authorization: str = ""
+    content_type: str = "application/grpc-web-text"
+
+
+def _detect_control_type(text: str) -> str:
+    low = text.lower()
+    if "зачет с оценкой" in low or "зачёт с оценкой" in low or "диф" in low:
+        return "Зачет с оценкой"
+    if "экз" in low:
+        return "Экзамен"
+    return "Зачет"
+
+
+def _extract_printable_strings(raw_bytes: bytes, min_len: int = 3) -> list[str]:
+    text = raw_bytes.decode("utf-8", errors="ignore")
+    chunks = re.findall(r"[А-Яа-яЁёA-Za-z0-9_.\-–—/:%(), ]{" + str(min_len) + r",}", text)
+    cleaned = []
+    for item in chunks:
+        s = re.sub(r"\s+", " ", item).strip()
+        if len(s) >= min_len and s not in cleaned:
+            cleaned.append(s)
+    return cleaned
+
+
+@app.get("/")
+def health_check():
+    return {"status": "ok", "service": "MIREA Pulse API", "target": PULSE_URL}
+
+
+@app.post("/api/pulse/grpc-proxy")
+async def proxy_pulse_grpc(req: GrpcProxyRequest):
+    if not req.endpoint_path.startswith("/"):
+        raise HTTPException(status_code=400, detail="endpoint_path должен начинаться с '/'")
+
+    url = f"{PULSE_BASE_URL}{req.endpoint_path}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Origin": PULSE_BASE_URL,
+        "Referer": PULSE_URL,
+        "Content-Type": req.content_type,
+        "X-Grpc-Web": "1",
+    }
+    if req.cookie:
+        headers["Cookie"] = req.cookie
+    if req.authorization:
+        headers["Authorization"] = req.authorization
+
+    try:
+        raw_body = base64.b64decode(req.body_b64) if req.body_b64 else b""
+    except Exception:
+        raise HTTPException(status_code=400, detail="Некорректный base64 в body_b64")
+
+    async with httpx.AsyncClient(follow_redirects=True, headers=headers, timeout=25.0) as client:
+        try:
+            resp = await client.post(url, content=raw_body)
+            raw_resp = resp.content
+            decoded_candidate = raw_resp
+            if "grpc-web-text" in resp.headers.get("content-type", "").lower():
+                try:
+                    decoded_candidate = base64.b64decode(raw_resp)
+                except Exception:
+                    decoded_candidate = raw_resp
+
+            strings = _extract_printable_strings(decoded_candidate, min_len=3)
+            return {
+                "status_code": resp.status_code,
+                "content_type": resp.headers.get("content-type", ""),
+                "response_b64": base64.b64encode(raw_resp).decode("ascii"),
+                "extracted_strings": strings[:300],
+            }
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Ошибка grpc-web запроса: {str(e)}")
+
+
+@app.post("/api/brs")
+async def get_brs_data(creds: AuthRequest):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Referer": "https://pulse.mirea.ru/",
+    }
+
+    async with httpx.AsyncClient(follow_redirects=True, headers=headers, timeout=25.0) as client:
+        try:
+            init_resp = await client.get(PULSE_URL)
+            soup = BeautifulSoup(init_resp.text, "html.parser")
+
+            form = soup.find("form")
+            if form:
+                action_url = form.get("action") or str(init_resp.url)
+                if action_url.startswith("/"):
+                    base = f"{init_resp.url.scheme}://{init_resp.url.host}"
+                    action_url = base + action_url
+
+                payload = {}
+                for inp in form.find_all("input"):
+                    name = inp.get("name")
+                    if name:
+                        payload[name] = inp.get("value", "")
+
+                for key in ["USER_LOGIN", "username", "login", "email"]:
+                    if key in payload or key in ["USER_LOGIN", "username"]:
+                        payload[key] = creds.login
+                for key in ["USER_PASSWORD", "password"]:
+                    if key in payload or key in ["USER_PASSWORD", "password"]:
+                        payload[key] = creds.password
+
+                auth_resp = await client.post(action_url, data=payload)
+                if "неверный логин или пароль" in auth_resp.text.lower() or "invalid username or password" in auth_resp.text.lower():
+                    raise HTTPException(status_code=401, detail="Неверный логин или пароль от аккаунта МИРЭА")
+
+            page_resp = await client.get(PULSE_URL)
+            page_soup = BeautifulSoup(page_resp.text, "html.parser")
+
+            student_name = "Студент МИРЭА"
+            group_name = "Не определена"
+
+            name_el = page_soup.select_one(".user-name, .profile-name, [class*='user'] [class*='name'], h1")
+            if name_el:
+                candidate = name_el.get_text(" ", strip=True)
+                if candidate and len(candidate) < 80:
+                    student_name = candidate
+
+            group_match = re.search(r"[А-ЯЁ]{4}-\d{2}-\d{2}", page_soup.get_text(" ", strip=True))
+            if group_match:
+                group_name = group_match.group(0)
+
+            subjects = []
+            rows = page_soup.select("table tbody tr, table tr, [class*='discipline'], [class*='row']")
+
+            for row in rows:
+                cols = [c.get_text(" ", strip=True) for c in row.find_all(["td", "th", "div"]) if c.get_text(" ", strip=True)]
+                if len(cols) < 2:
+                    continue
+
+                numbers = []
+                for col in cols[1:]:
+                    cleaned = col.replace("%", "").replace("б.", "").replace(",", ".").strip()
+                    match = re.search(r"-?\d+(?:\.\d+)?", cleaned)
+                    if match:
+                        try:
+                            numbers.append(float(match.group(0)))
+                        except ValueError:
+                            continue
+
+                if numbers:
+                    subj_name = cols[0]
+                    if len(subj_name) < 3 or subj_name.lower() in ["дисциплина", "предмет", "название", "№"]:
+                        continue
+
+                    sdo_percent = numbers[0]
+                    current_points = numbers[1] if len(numbers) > 1 else 0.0
+                    control_type = _detect_control_type(row.get_text(" ", strip=True))
+
+                    subjects.append({
+                        "name": subj_name,
+                        "control_type": control_type,
+                        "sdo_percent": sdo_percent,
+                        "current_points": current_points,
+                    })
+
+            if not subjects:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Страница merged-disciplines открыта, но данные дисциплин не найдены (данные приходят через grpc-web запросы GetStudentTermPlansWithDisciplines и GetAttendancesAndLRSByDisciplinesIds)."
+                )
+
+            return {
+                "student_name": student_name,
+                "group": group_name,
+                "semester": "Текущий семестр",
+                "subjects": subjects,
+            }
+
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Ошибка при обращении к pulse.mirea.ru: {str(e)}")
+
+Предложения по дальнейшему развитию (внедрю после «ОК»)
+
+    Скинь скриншот или текст вкладки Headers и Payload из запроса GetStudentTermPlansWithDisciplines / GetAttendancesAndLRSByDisciplinesIds — соберу точный разбор полей или скрипт перехвата прямо из консоли/расширения браузера.
+
+    Добавить в index.html импорт JSON/данных напрямую в дашборд, чтобы можно было вставлять выгруженные данные дисциплин без ожидания настройки сервера.
+
+По скриншотам видна точная картина того, как устроен бэкенд pulse.mirea.ru
+:   
+изображение.pngЕщё 2
+
+    Сервис и метод: POST [https://pulse.mirea.ru/rtu_tc.student.api.StudentService/GetStudentTermPlansWithDisciplines](https://pulse.mirea.ru/rtu_tc.student.api.StudentService/GetStudentTermPlansWithDisciplines) (рядом в том же сервисе rtu_tc.student.api.StudentService/ лежит GetAttendancesAndLRSByDisciplinesIds)
+    .   
+    изображение.png
+
+    Авторизация и защита: используется сессионная кука Pulse.Auth.Cookie плюс куки защиты ddos-guard (__ddg1_, __ddg8_, __ddg9_, __ddg10_)
+    . Обычный POST с логином и паролем на форму сюда не подойдет — нужен либо Pulse.Auth.Cookie (и при необходимости __ddg*), либо выполнение запроса из браузера / расширения, где кука уже есть
+    .   
+    изображение (1).pngЕщё 1
+
+    Формат данных: Content-Type: application/grpc-web+proto на входе и application/grpc-web на выходе
+    . Это бинарный Protobuf внутри gRPC-web фреймов (1 байт флага + 4 байта длины сообщения + полезная нагрузка).   
+    изображение (1).pngЕщё 1
+
+Список правок
+
+    В main.py обновлен /api/pulse/grpc-proxy: добавлен парсер gRPC-web фреймов и wire-формата Protobuf (без необходимости иметь .proto-файлы), который вытаскивает текстовые поля (названия дисциплин, статусы, коды) и числовые значения (varint / float32 / double64) из бинарного ответа.
+
+    Добавлена поддержка поля pulse_auth_cookie (можно передать целиком строку Cookie или отдельно значение Pulse.Auth.Cookie).
+
+Обновленный код main.py (бэкенд)
+Python
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import httpx
+import re
+import base64
+import struct
+
+app = FastAPI(title="MIREA Pulse gRPC-Web API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+PULSE_BASE_URL = "https://pulse.mirea.ru"
+PULSE_URL = "https://pulse.mirea.ru/services/merged-disciplines"
+
+
+class GrpcProxyRequest(BaseModel):
+    endpoint_path: str = "/rtu_tc.student.api.StudentService/GetStudentTermPlansWithDisciplines"
+    body_b64: str = ""
+    cookie: str = ""
+    pulse_auth_cookie: str = ""
+    authorization: str = ""
+    content_type: str = "application/grpc-web+proto"
+
+
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    while pos < len(buf):
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return result, pos
+        shift += 7
+    raise ValueError("Truncated varint")
+
+
+def _parse_proto_wire(buf: bytes, depth: int = 0, max_depth: int = 6) -> dict:
+    """Базовый декодер protobuf wire-формата без .proto схемы."""
+    pos = 0
+    strings: list[str] = []
+    numbers: list[float | int] = []
+    nested: list[dict] = []
+
+    while pos < len(buf) and depth <= max_depth:
+        try:
+            tag, next_pos = _read_varint(buf, pos)
+        except ValueError:
+            break
+        pos = next_pos
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+
+        if field_num == 0:
+            break
+
+        if wire_type == 0:  # Varint
+            try:
+                val, pos = _read_varint(buf, pos)
+                numbers.append(val)
+            except ValueError:
+                break
+        elif wire_type == 1:  # 64-bit (fixed64 / double)
+            if pos + 8 > len(buf):
+                break
+            chunk = buf[pos : pos + 8]
+            pos += 8
+            try:
+                dbl = struct.unpack("<d", chunk)[0]
+                if abs(dbl) < 1e9 and dbl == dbl:
+                    numbers.append(round(dbl, 4))
+            except struct.error:
+                pass
+        elif wire_type == 2:  # Length-delimited (string, bytes, embedded message)
+            try:
+                length, pos = _read_varint(buf, pos)
+            except ValueError:
+                break
+            if length < 0 or pos + length > len(buf):
+                break
+            chunk = buf[pos : pos + length]
+            pos += length
+
+            # Пробуем прочитать как UTF-8 строку
+            try:
+                text = chunk.decode("utf-8")
+                if text and all(ch.isprintable() or ch in "\n\r\t" for ch in text):
+                    cleaned = re.sub(r"\s+", " ", text).strip()
+                    if len(cleaned) >= 2:
+                        strings.append(cleaned)
+                        continue
+            except UnicodeDecodeError:
+                pass
+
+            # Иначе пробуем как вложенное protobuf-сообщение
+            sub = _parse_proto_wire(chunk, depth + 1, max_depth)
+            if sub["strings"] or sub["numbers"] or sub["nested"]:
+                nested.append({"field": field_num, **sub})
+        elif wire_type == 5:  # 32-bit (fixed32 / float)
+            if pos + 4 > len(buf):
+                break
+            chunk = buf[pos : pos + 4]
+            pos += 4
+            try:
+                flt = struct.unpack("<f", chunk)[0]
+                if abs(flt) < 1e7 and flt == flt:
+                    numbers.append(round(flt, 4))
+            except struct.error:
+                pass
+        else:
+            break
+
+    return {
+        "strings": strings,
+        "numbers": numbers,
+        "nested": nested,
+    }
+
+
+def _decode_grpc_web_frames(raw_resp: bytes, content_type: str) -> list[dict]:
+    payload = raw_resp
+    if "grpc-web-text" in content_type.lower():
+        try:
+            payload = base64.b64decode(raw_resp)
+        except Exception:
+            payload = raw_resp
+
+    frames = []
+    idx = 0
+    while idx + 5 <= len(payload):
+        flags = payload[idx]
+        msg_len = int.from_bytes(payload[idx + 1 : idx + 5], byteorder="big")
+        idx += 5
+        if idx + msg_len > len(payload):
+            break
+        msg_bytes = payload[idx : idx + msg_len]
+        idx += msg_len
+        frames.append({
+            "flags": flags,
+            "length": msg_len,
+            "parsed": _parse_proto_wire(msg_bytes),
+        })
+
+    if not frames and payload:
+        frames.append({
+            "flags": 0,
+            "length": len(payload),
+            "parsed": _parse_proto_wire(payload),
+        })
+
+    return frames
+
+
+@app.get("/")
+def health_check():
+    return {"status": "ok", "service": "MIREA Pulse gRPC-Web API", "target": PULSE_URL}
+
+
+@app.post("/api/pulse/grpc-proxy")
+async def proxy_pulse_grpc(req: GrpcProxyRequest):
+    if not req.endpoint_path.startswith("/"):
+        raise HTTPException(status_code=400, detail="endpoint_path должен начинаться с '/'")
+
+    cookie_parts = []
+    if req.cookie:
+        cookie_parts.append(req.cookie.strip().rstrip(";"))
+    if req.pulse_auth_cookie:
+        val = req.pulse_auth_cookie.strip()
+        if not val.startswith("Pulse.Auth.Cookie="):
+            val = f"Pulse.Auth.Cookie={val}"
+        cookie_parts.append(val)
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0",
+        "Origin": PULSE_BASE_URL,
+        "Referer": PULSE_URL,
+        "Content-Type": req.content_type,
+        "X-Grpc-Web": "1",
+        "X-Requested-With": "XMLHttpRequest",
+        "pulse-app-type": "pulse-app",
+    }
+    if cookie_parts:
+        headers["Cookie"] = "; ".join(cookie_parts)
+    if req.authorization:
+        headers["Authorization"] = req.authorization
+
+    try:
+        raw_body = base64.b64decode(req.body_b64) if req.body_b64 else b""
+    except Exception:
+        raise HTTPException(status_code=400, detail="Некорректный base64 в body_b64")
+
+    async with httpx.AsyncClient(follow_redirects=True, headers=headers, timeout=25.0) as client:
+        try:
+            resp = await client.post(f"{PULSE_BASE_URL}{req.endpoint_path}", content=raw_body)
+            resp_ct = resp.headers.get("content-type", "")
+            frames = _decode_grpc_web_frames(resp.content, resp_ct)
+            return {
+                "status_code": resp.status_code,
+                "content_type": resp_ct,
+                "frames": frames,
+            }
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Ошибка grpc-web запроса: {str(e)}")
+
+Как быстро проверить ответ прямо в браузере
+
+Чтобы не гадать над бинарным ответом вручную, открой вкладку Ответ (Response) у GetStudentTermPlansWithDisciplines и GetAttendancesAndLRSByDisciplinesIds в DevTools
+:   
+изображение.png
+
+    Если там сырые символы/текст, можно скопировать тело запроса (Payload / Тело запроса — на скриншоте видно Content-Length: 43)
+     и само тело ответа, либо скинуть сюда фрагмент Ответ (Response) — по строкам и числам рядом с названиями предметов сразу будет видно, какое поле отвечает за процент СДО, а какое за баллы.
+    изображение (2).png
+
+Вот AAABjc4KrJgBCAES7woKRwokYjk2NTRmMTAtOGI5Zi00N2ZlLWFiNTEtZDdmMDZkOTM5Yzk1Eh/QmNC90L7RgdGC0YDQsNC90L3Ri9C5INGP0LfRi9C6EqMKCiQ0MDU0OGJmMi0xMzRjLTQ1ZGUtOGFjOC0zNTM2YTQ5OTVlMzkSkQkKJDQzNGUwYWM5LTUzMWEtNDhlNS04NTgwLWU3YTZmMWE4MmY5MxKGBQokNWVkZjllMTItYTBkMS00MTIwLWE1ZjYtZmIyMThiMjYyYjE5Eh/QmNC90L7RgdGC0YDQsNC90L3Ri9C5INGP0LfRi9C6GpEBCiQ4NjY2NzVmZC0xNTkxLTNjZWQtOGVlZi1mNjkzMDQ5YmI4YmMSX9Ca0LDRhNC10LTRgNCwINC40L3QvtGB0YLRgNCw0L3QvdGL0YUg0Y/Qt9GL0LrQvtCyINC4INGG0LjRhNGA0L7QstGL0YUg0LrQvtC80LzRg9C90LjQutCw0YbQuNC5GgjQmNCv0KbQmiKVAQokMDZmZGUxN2EtZGVhOC00MzhjLTkwNzUtOWJiNTdmOTQzZmU5EmkKJGU1YzI4OWMxLWY1ZWUtNGViYy04MDI5LTQwMmNlODA4MTM5ZRIn0J/RgNCw0LrRgtC40YfQtdGB0LrQuNC1INC30LDQvdGP0YLQuNGPGhTQn9GA0LDQutGCLtC30LDQvS3RjyIC0J8YWiAtKngKJGYxOGY5ODYwLTU4MWYtNGYyMy04MmFkLTgxZmE2NzBlN2FjMxJNCiQ2Njk4ZDIyNi1mMWNhLTRkOGItYmZiMS03MjY3YmY1MmZkNTMSFdCS0YHQtdCz0L4g0YfQsNGB0L7QshoK0JLRgdC10LPQviIC0JIY/AEqlAEKJGQyNzdkNjM4LWJiMzAtNDNlMS05ODdiLTZlNmE3MzE2YWZkNRJqCiRkNjdiZmFkZC05NTQ3LTRhN2MtYjI1Yi0zNzBjNmFlNzNiNmYSK9Ch0LDQvNC+0YHRgtC+0Y/RgtC10LvRjNC90LDRjyDRgNCw0LHQvtGC0LAaD9Ch0LDQvC4g0YDQsNCxLiIE0KHQoBh4MAMaNgokMDU4ZjVkZDktZjQxMC00OTBhLWE5MTgtMmY2NTExODJiZmVkEgrQl9Cw0YfQtdGCGgLQlyKVAQokYzRmNjg4NTgtYjAyNC00YWY0LWEyZDYtOWNhMWQxZjkwNzI3EmkKJGU1YzI4OWMxLWY1ZWUtNGViYy04MDI5LTQwMmNlODA4MTM5ZRIn0J/RgNCw0LrRgtC40YfQtdGB0LrQuNC1INC30LDQvdGP0YLQuNGPGhTQn9GA0LDQutGCLtC30LDQvS3RjyIC0J8YHiAPKncKJDgxYzEwODNmLTFhOGMtNDgxZC04ZTQzLTE1MmE0Y2YwNTU0ORJNCiQ2Njk4ZDIyNi1mMWNhLTRkOGItYmZiMS03MjY3YmY1MmZkNTMSFdCS0YHQtdCz0L4g0YfQsNGB0L7QshoK0JLRgdC10LPQviIC0JIYSCqUAQokYzhmNDBiN2MtYzA0Ny00ZGM5LWFiNTEtOWE0ZTRjZDYyZTc3EmoKJGQ2N2JmYWRkLTk1NDctNGE3Yy1iMjViLTM3MGM2YWU3M2I2ZhIr0KHQsNC80L7RgdGC0L7Rj9GC0LXQu9GM0L3QsNGPINGA0LDQsdC+0YLQsBoP0KHQsNC8LiDRgNCw0LEuIgTQodCgGCcwASIxCiRhZjE2Y2Y1ZC04NjllLTQ2NWMtYmIxNy1iYTJjMjEwZWNhYzQSCTIwMjYvMjAyNyo0CiQyYmE3NTYxYi0yYWU5LTQwNzItODZlMi1iNTIyMWNjYzBkYTYSDNC30LjQvNC90LjQuRKHDAo+CiQ1MWRmZDYzZi0xZmFiLTRiNjEtYmFiZi02ZTdiZTY0ZTllZTISFtCY0L3RhNC+0YDQvNCw0YLQuNC60LASxAsKJDIwM2FjNjgwLWY0ZDQtNGJiNy1iN2ZiLTdlNWU3NmE2MmYwMxKyCgokZTI5NjcwMTQtYjFiYS00M2VlLTg5OGQtY2E4OTgxNTEzYmRhEq8FCiRmNzllZGNmOC0yZTI2LTQxOTEtODk1YS02ZTUxODhiY2Y3YmESFtCY0L3RhNC+0YDQvNCw0YLQuNC60LAaUQokNjMxY2I4YTgtYTYyOS0zNzE1LWFiYjgtZGQwMDc0NDAyZmQ1EiXQmtCw0YTQtdC00YDQsCDQuNC90YTQvtGA0LzQsNGC0LjQutC4GgLQmCJyCiQ3NjQ2ZDFhYy1lNjkxLTQxOGEtYmYwZi0wYmJjYzI1MTc4OTISRgokNzk1YThjMjMtN2MyNS00N2M1LWJiODktMWY3ZGQwOGE0Zjk0EgzQm9C10LrRhtC40LgaDNCb0LXQutGG0LjQuCIC0JsYECAIIpUBCiRjMmZlM2VhOC0yYjM5LTQyNDMtOTI3YS04NmFhZWM2M2ViMWISaQokZTVjMjg5YzEtZjVlZS00ZWJjLTgwMjktNDAyY2U4MDgxMzllEifQn9GA0LDQutGC0LjRh9C10YHQutC40LUg0LfQsNC90Y/RgtC40Y8aFNCf0YDQsNC60YIu0LfQsNC9LdGPIgLQnxhAICAqdwokMDE5YmNhYTctNDIwZC00ZjllLWJkY2EtZGZiMDRlNzMzMDQ5Ek0KJDY2OThkMjI2LWYxY2EtNGQ4Yi1iZmIxLTcyNjdiZjUyZmQ1MxIV0JLRgdC10LPQviDRh9Cw0YHQvtCyGgrQktGB0LXQs9C+IgLQkhhsKpQBCiQ3ZWI3NWM0Yi0xNzVmLTQ3N2MtODU4My02OGIxOWQ5YTc5MjASagokZDY3YmZhZGQtOTU0Ny00YTdjLWIyNWItMzcwYzZhZTczYjZmEivQodCw0LzQvtGB0YLQvtGP0YLQtdC70YzQvdCw0Y8g0YDQsNCx0L7RgtCwGg/QodCw0LwuINGA0LDQsS4iBNCh0KAYBDABGjoKJDQ2ZTk5ZmM1LWZhM2MtNDliMi1iMzk2LTVkMzI0OTY5NmFhMBIO0K3QutC30LDQvNC10L0aAtCtInIKJDQwYzhiYmYyLTZhYjAtNGM0Yi04ODEyLTA4NjhlM2EzYjIxNhJGCiQ3OTVhOGMyMy03YzI1LTQ3YzUtYmI4OS0xZjdkZDA4YTRmOTQSDNCb0LXQutGG0LjQuBoM0JvQtdC60YbQuNC4IgLQmxgQIAgilQEKJDc3NTQzMzIwLTExMjktNGZkMS04NTA0LTUyZjkyMTU2YjFlNhJpCiRlNWMyODljMS1mNWVlLTRlYmMtODAyOS00MDJjZTgwODEzOWUSJ9Cf0YDQsNC60YLQuNGH0LXRgdC60LjQtSDQt9Cw0L3Rj9GC0LjRjxoU0J/RgNCw0LrRgi7Qt9Cw0L0t0Y8iAtCfGEAgICp3CiRmZDcyMDViOC1mMGU2LTQzMjEtYTE4Ni1lOTdlYjkzMjJjYmQSTQokNjY5OGQyMjYtZjFjYS00ZDhiLWJmYjEtNzI2N2JmNTJmZDUzEhXQktGB0LXQs9C+INGH0LDRgdC+0LIaCtCS0YHQtdCz0L4iAtCSGGwqlAEKJDg0ZWJhMTBmLWRmNTAtNDJiZC1hODIxLWFlY2ZiNjVmYTIyYhJqCiRkNjdiZmFkZC05NTQ3LTRhN2MtYjI1Yi0zNzBjNmFlNzNiNmYSK9Ch0LDQvNC+0YHRgtC+0Y/RgtC10LvRjNC90LDRjyDRgNCw0LHQvtGC0LAaD9Ch0LDQvC4g0YDQsNCxLiIE0KHQoBgEMAEiMQokYWYxNmNmNWQtODY5ZS00NjVjLWJiMTctYmEyYzIxMGVjYWM0EgkyMDI2LzIwMjcqNAokMmJhNzU2MWItMmFlOS00MDcyLTg2ZTItYjUyMjFjY2MwZGE2EgzQt9C40LzQvdC40LkStQwKQwokZjlkOTVjYTMtZWQ2Ni00YjcwLWIzYmUtMjY3ZjhhYmVmNTFiEhvQmNGB0YLQvtGA0LjRjyDQoNC+0YHRgdC40LgS7QsKJDk0Y2MzMmJiLTk3Y2ItNDcwMC1iMGNiLTU1MDNiYTA4NzIzZRLbCgokMGY0NGI1YTctYmY0My00MTUwLWJiNGItMTEwZmNjNmEyYjhjEtwFCiQ5ZjRjOTNmOS0yZjNhLTRiODUtYTc4Yy03NjM1OGM3ZDhiMDQSG9CY0YHRgtC+0YDQuNGPINCg0L7RgdGB0LjQuBp4CiRkZGFjNTI3Ny04NzQ1LTNkNzEtOWQ2Yy1mMTkxYjIyNGJjN2YSSNCa0LDRhNC10LTRgNCwINCz0YPQvNCw0L3QuNGC0LDRgNC90YvRhSDQuCDRgdC+0YbQuNCw0LvRjNC90YvRhSDQvdCw0YPQuhoG0JPQodCdInIKJDNiMGU2YWI3LTUwZTUtNGE5Zi04NDVlLTZmMWYzMjQ3OWVhMhJGCiQ3OTVhOGMyMy03YzI1LTQ3YzUtYmI4OS0xZjdkZDA4YTRmOTQSDNCb0LXQutGG0LjQuBoM0JvQtdC60YbQuNC4IgLQmxg+IB8ilQEKJDg2NDU5ZTE1LWFmZDEtNDdjYS1hNzJkLTNmOGZiZmEyZjA1MhJpCiRlNWMyODljMS1mNWVlLTRlYmMtODAyOS00MDJjZTgwODEzOWUSJ9Cf0YDQsNC60YLQuNGH0LXRgdC60LjQtSDQt9Cw0L3Rj9GC0LjRjxoU0J/RgNCw0LrRgi7Qt9Cw0L0t0Y8iAtCfGD4gHyp4CiQwMDEyMTlkNy1lNjk4LTQxMjQtYTE0MS00ZWVkOWQyMzE3OWESTQokNjY5OGQyMjYtZjFjYS00ZDhiLWJmYjEtNzI2N2JmNTJmZDUzEhXQktGB0LXQs9C+INGH0LDRgdC+0LIaCtCS0YHQtdCz0L4iAtCSGJABKpQBCiRiZjFmODAzOC03NjZiLTRlMzctODNiNS1lM2EyNGQ3ZmI3MzQSagokZDY3YmZhZGQtOTU0Ny00YTdjLWIyNWItMzcwYzZhZTczYjZmEivQodCw0LzQvtGB0YLQvtGP0YLQtdC70YzQvdCw0Y8g0YDQsNCx0L7RgtCwGg/QodCw0LwuINGA0LDQsS4iBNCh0KAYDDACGjYKJDA1OGY1ZGQ5LWY0MTAtNDkwYS1hOTE4LTJmNjUxMTgyYmZlZBIK0JfQsNGH0LXRghoC0JcicgokYTIxZjJmY2UtNDAzZC00OTRhLWEzNzItOWUwZjc5YWNlMTU4EkYKJDc5NWE4YzIzLTdjMjUtNDdjNS1iYjg5LTFmN2RkMDhhNGY5NBIM0JvQtdC60YbQuNC4GgzQm9C10LrRhtC40LgiAtCbGB4gDyKVAQokZWViODE3NGMtOTZmMi00NDM1LWExYzItNTBkNWNiZjZmN2Q0EmkKJGU1YzI4OWMxLWY1ZWUtNGViYy04MDI5LTQwMmNlODA4MTM5ZRIn0J/RgNCw0LrRgtC40YfQtdGB0LrQuNC1INC30LDQvdGP0YLQuNGPGhTQn9GA0LDQutGCLtC30LDQvS3RjyIC0J8YHiAPKncKJDIxNjhjNWFjLWJlYmUtNDExNS05ODk2LWUxZjkzYmFiYWVhNRJNCiQ2Njk4ZDIyNi1mMWNhLTRkOGItYmZiMS03MjY3YmY1MmZkNTMSFdCS0YHQtdCz0L4g0YfQsNGB0L7QshoK0JLRgdC10LPQviIC0JIYSCqUAQokODQ0NGM3MmEtYmE0MS00ODdmLWE3ODUtMWUxYmUxNzE3YzI3EmoKJGQ2N2JmYWRkLTk1NDctNGE3Yy1iMjViLTM3MGM2YWU3M2I2ZhIr0KHQsNC80L7RgdGC0L7Rj9GC0LXQu9GM0L3QsNGPINGA0LDQsdC+0YLQsBoP0KHQsNC8LiDRgNCw0LEuIgTQodCgGAkwASIxCiRhZjE2Y2Y1ZC04NjllLTQ2NWMtYmIxNy1iYTJjMjEwZWNhYzQSCTIwMjYvMjAyNyo0CiQyYmE3NTYxYi0yYWU5LTQwNzItODZlMi1iNTIyMWNjYzBkYTYSDNC30LjQvNC90LjQuRKXDQp4CiQzNzEwYjcyYi1jMTQxLTRhMTItOGE3Yy1mYzFjNDUxOTYxMzUSUNCb0LjQvdC10LnQvdCw0Y8g0LDQu9Cz0LXQsdGA0LAg0Lgg0LDQvdCw0LvQuNGC0LjRh9C10YHQutCw0Y8g0LPQtdC+0LzQtdGC0YDQuNGPEpoMCiQxODc1YmYxMC03ODg3LTQxZjgtYTY5MC1hM2JjYzM4YjgwOGISiAsKJDE3YzEyN2YzLThkMzAtNDUxMy05ODkxLTA4NDYwM2Q2ZjI0NRKFBgokYWE1NjEyOWMtMGRmOS00ZDAyLTlkMTEtMDdhMDdlYmU3MTA3ElDQm9C40L3QtdC50L3QsNGPINCw0LvQs9C10LHRgNCwINC4INCw0L3QsNC70LjRgtC40YfQtdGB0LrQsNGPINCz0LXQvtC80LXRgtGA0LjRjxpsCiQ2MDM3NmEwMS0xODU5LTMyYWEtOGViMy0yZmI4ZmY2NjM1YTgSN9Ca0LDRhNC10LTRgNCwINCy0YvRgdGI0LXQuSDQvNCw0YLQtdC80LDRgtC40LrQuF/QmNCa0JEaC9CS0Jxf0JjQmtCRInIKJGVhNzljY2UxLTk4OTQtNDMyZC04MTVjLWYyODYyMWY1N2MwMBJGCiQ3OTVhOGMyMy03YzI1LTQ3YzUtYmI4OS0xZjdkZDA4YTRmOTQSDNCb0LXQutGG0LjQuBoM0JvQtdC60YbQuNC4IgLQmxhAICAilQEKJDhkYmNmMmU5LWM1MWYtNDVhYi1iZTJlLWUxMzVkZGY0YTQyORJpCiRlNWMyODljMS1mNWVlLTRlYmMtODAyOS00MDJjZTgwODEzOWUSJ9Cf0YDQsNC60YLQuNGH0LXRgdC60LjQtSDQt9Cw0L3Rj9GC0LjRjxoU0J/RgNCw0LrRgi7Qt9Cw0L0t0Y8iAtCfGEAgICp4CiQzNDNkZmM0Ny1kMTliLTQ4ZGItOTFlZi0zMGJlN2M0N2NjMDgSTQokNjY5OGQyMjYtZjFjYS00ZDhiLWJmYjEtNzI2N2JmNTJmZDUzEhXQktGB0LXQs9C+INGH0LDRgdC+0LIaCtCS0YHQtdCz0L4iAtCSGPwBKpQBCiRjNDcwYjA1NC03MjQyLTRiODEtOTE2Yy0yYjExY2M1YzYxMmESagokZDY3YmZhZGQtOTU0Ny00YTdjLWIyNWItMzcwYzZhZTczYjZmEivQodCw0LzQvtGB0YLQvtGP0YLQtdC70YzQvdCw0Y8g0YDQsNCx0L7RgtCwGg/QodCw0LwuINGA0LDQsS4iBNCh0KAYNDACGjoKJDQ2ZTk5ZmM1LWZhM2MtNDliMi1iMzk2LTVkMzI0OTY5NmFhMBIO0K3QutC30LDQvNC10L0aAtCtInIKJDE1ZmQ0NTkyLTM5ZGItNDRkZC04NDljLTdlYTY1MmJmMGVmYhJGCiQ3OTVhOGMyMy03YzI1LTQ3YzUtYmI4OS0xZjdkZDA4YTRmOTQSDNCb0LXQutGG0LjQuBoM0JvQtdC60YbQuNC4IgLQmxggIBAilQEKJDdkNGJlMDA5LTJiMGUtNGIyYy1iMjU0LTkzMTEwYmI3ZWU1ZhJpCiRlNWMyODljMS1mNWVlLTRlYmMtODAyOS00MDJjZTgwODEzOWUSJ9Cf0YDQsNC60YLQuNGH0LXRgdC60LjQtSDQt9Cw0L3Rj9GC0LjRjxoU0J/RgNCw0LrRgi7Qt9Cw0L0t0Y8iAtCfGCAgECp3CiQ1ZjdjNWU4ZS05OWJjLTQ5MmQtYWUyMi03NWMyZTc4ZmRhYzISTQokNjY5OGQyMjYtZjFjYS00ZDhiLWJmYjEtNzI2N2JmNTJmZDUzEhXQktGB0LXQs9C+INGH0LDRgdC+0LIaCtCS0YHQtdCz0L4iAtCSGGwqlAEKJGViMjYzODhiLWM5MjEtNDEzZC1hYjViLWFmZWJlNjU4ZGQ0ZRJqCiRkNjdiZmFkZC05NTQ3LTRhN2MtYjI1Yi0zNzBjNmFlNzNiNmYSK9Ch0LDQvNC+0YHRgtC+0Y/RgtC10LvRjNC90LDRjyDRgNCw0LHQvtGC0LAaD9Ch0LDQvC4g0YDQsNCxLiIE0KHQoBgIMAEiMQokYWYxNmNmNWQtODY5ZS00NjVjLWJiMTctYmEyYzIxMGVjYWM0EgkyMDI2LzIwMjcqNAokMmJhNzU2MWItMmFlOS00MDcyLTg2ZTItYjUyMjFjY2MwZGE2EgzQt9C40LzQvdC40LkSyQwKUQokNTI0MGI0NzctODU0NC00Y2I4LTk0NWItMzczMWFkMmI0MzBlEinQnNCw0YLQtdC80LDRgtC40YfQtdGB0LrQuNC5INCw0L3QsNC70LjQtxLzCwokMjRkMDNiNGItMzE2ZS00N2M1LThlMmYtNjI0NGNjNTk5NDlmEuEKCiRkZTgwZjkyMC00YTE2LTRhYTctYjM3OC1kYTEyZjZjMDAyNTUS3gUKJGE0YTRjYWExLTYxM2YtNDQwYS04MjNjLWRiNTgzNDMyODI1NxIp0JzQsNGC0LXQvNCw0YLQuNGH0LXRgdC60LjQuSDQsNC90LDQu9C40LcabAokNjAzNzZhMDEtMTg1OS0zMmFhLThlYjMtMmZiOGZmNjYzNWE4EjfQmtCw0YTQtdC00YDQsCDQstGL0YHRiNC10Lkg0LzQsNGC0LXQvNCw0YLQuNC60Lhf0JjQmtCRGgvQktCcX9CY0JrQkSJyCiQ4ZWQwYWFjOC0xY2I3LTQyZTctODUyMC03ZTk3MjY4ZDNjMGQSRgokNzk1YThjMjMtN2MyNS00N2M1LWJiODktMWY3ZGQwOGE0Zjk0EgzQm9C10LrRhtC40LgaDNCb0LXQutGG0LjQuCIC0JsYYCAwIpUBCiRlYzRiMjEyZC02N2JmLTQxMWEtOWU0YS02MGZiNzk4MWE2MTESaQokZTVjMjg5YzEtZjVlZS00ZWJjLTgwMjktNDAyY2U4MDgxMzllEifQn9GA0LDQutGC0LjRh9C10YHQutC40LUg0LfQsNC90Y/RgtC40Y8aFNCf0YDQsNC60YIu0LfQsNC9LdGPIgLQnxhgIDAqeAokMDEzZjM1ZjYtOTIyZi00OWNmLTk1NzYtNDJiMWVmYzIzMWFlEk0KJDY2OThkMjI2LWYxY2EtNGQ4Yi1iZmIxLTcyNjdiZjUyZmQ1MxIV0JLRgdC10LPQviDRh9Cw0YHQvtCyGgrQktGB0LXQs9C+IgLQkhjoAiqUAQokMWZkYWNkOWMtZWQxMS00NDI4LWFkNzEtOGI0MjEyMTZhYjcwEmoKJGQ2N2JmYWRkLTk1NDctNGE3Yy1iMjViLTM3MGM2YWU3M2I2ZhIr0KHQsNC80L7RgdGC0L7Rj9GC0LXQu9GM0L3QsNGPINGA0LDQsdC+0YLQsBoP0KHQsNC8LiDRgNCw0LEuIgTQodCgGDwwAxo6CiQ0NmU5OWZjNS1mYTNjLTQ5YjItYjM5Ni01ZDMyNDk2OTZhYTASDtCt0LrQt9Cw0LzQtdC9GgLQrSJyCiRiNDU5YjkxNi03OTcxLTQ1ZmItYWZkMy1kOTFlZDU2YjQ1YjMSRgokNzk1YThjMjMtN2MyNS00N2M1LWJiODktMWY3ZGQwOGE0Zjk0EgzQm9C10LrRhtC40LgaDNCb0LXQutGG0LjQuCIC0JsYICAQIpUBCiQ5NDljNjM0ZC1mMDY4LTRkZjMtYTBiMC0zMDFkZjI2YmVhNDMSaQokZTVjMjg5YzEtZjVlZS00ZWJjLTgwMjktNDAyY2U4MDgxMzllEifQn9GA0LDQutGC0LjRh9C10YHQutC40LUg0LfQsNC90Y/RgtC40Y8aFNCf0YDQsNC60YIu0LfQsNC9LdGPIgLQnxggIBAqdwokMTlhZTdhNmItNjBjNC00NjYyLTlkZGMtNTExMWZlMWFmODEwEk0KJDY2OThkMjI2LWYxY2EtNGQ4Yi1iZmIxLTcyNjdiZjUyZmQ1MxIV0JLRgdC10LPQviDRh9Cw0YHQvtCyGgrQktGB0LXQs9C+IgLQkhhsKpQBCiQxYWI4OGI5ZC1mZGQ2LTQ4NWQtYjZhYy0zMDljMjdjZWFmY2USagokZDY3YmZhZGQtOTU0Ny00YTdjLWIyNWItMzcwYzZhZTczYjZmEivQodCw0LzQvtGB0YLQvtGP0YLQtdC70YzQvdCw0Y8g0YDQsNCx0L7RgtCwGg/QodCw0LwuINGA0LDQsS4iBNCh0KAYCDABIjEKJGFmMTZjZjVkLTg2OWUtNDY1Yy1iYjE3LWJhMmMyMTBlY2FjNBIJMjAyNi8yMDI3KjQKJDJiYTc1NjFiLTJhZTktNDA3Mi04NmUyLWI1MjIxY2NjMGRhNhIM0LfQuNC80L3QuNC5Er8NCmoKJGMxYzJhMGM1LTgxNDAtNGJjYy1iMjJiLTI3NWZjMTAyZTZlMxJC0J7RgdC90L7QstGLINC40L3RhNC+0YDQvNCw0YbQuNC+0L3QvdC+0Lkg0LHQtdC30L7Qv9Cw0YHQvdC+0YHRgtC4EtAMCiQ2NzgwNzM0ZS0wMGU5LTQxYzEtYWQzYS0xZjkzMWM2MTZhZTUSvgsKJDdhNWFlNjU3LWJmZTgtNDUyMS05YmMwLTYwM2E2ZGRkMWU2MxK+BgokYzIyZThjYjYtYjJhZC00YzE5LTgyNTctODAwNDUyNzRkYzY2EkLQntGB0L3QvtCy0Ysg0LjQvdGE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ZDcxLTlkNmMtZjE5MWIyMjRiYzdmEkjQmtCw0YTQtdC00YDQsCDQs9GD0LzQsNC90LjRgtCw0YDQvdGL0YUg0Lgg0YHQvtGG0LjQsNC70YzQvdGL0YUg0L3QsNGD0LoaBtCT0KHQnSJyCiQ4MDdmZTc4OC1kODRkLTRiODUtODEyYy1lYmQ4MTIwYTViMTcSRgokNzk1YThjMjMtN2MyNS00N2M1LWJiODktMWY3ZGQwOGE0Zjk0EgzQm9C10LrRhtC40LgaDNCb0LXQutGG0LjQuCIC0JsYDiAHIpUBCiRhZjZiNWQ5Mi04YWIwLTQyMmUtYjY3ZC03MGI2ZDcwNWQ1YWYSaQokZTVjMjg5YzEtZjVlZS00ZWJjLTgwMjktNDAyY2U4MDgxMzllEifQn9GA0LDQutGC0LjRh9C10YHQutC40LUg0LfQsNC90Y/RgtC40Y8aFNCf0YDQsNC60YIu0LfQsNC9LdGPIgLQnxgeIA8qdwokM2E2YzUwY2EtMTlmNC00MzI0LTkwNzYtNDhkYzE5YjcxY2FiEk0KJDY2OThkMjI2LWYxY2EtNGQ4Yi1iZmIxLTcyNjdiZjUyZmQ1MxIV0JLRgdC10LPQviDRh9Cw0YHQvtCyGgrQktGB0LXQs9C+IgLQkhhIKpQBCiQ4MDQxNTVmYS1iZDFmLTQ3NGItYjczOC0xMmU5YzAwMTdiZDgSagokZDY3YmZhZGQtOTU0Ny00YTdjLWIyNWItMzcwYzZhZTczYjZmEivQodCw0LzQvtGB0YLQvtGP0YLQtdC70YzQvdCw0Y8g0YDQsNCx0L7RgtCwGg/QodCw0LwuINGA0LDQsS4iBNCh0KAYEzABGjYKJDA1OGY1ZGQ5LWY0MTAtNDkwYS1hOTE4LTJmNjUxMTgyYmZlZBIK0JfQsNGH0LXRghoC0JcicgokMThjODJjMjItMWM3Yy00NWE5LTg4OTAtMWY1M2IwMGNhMDgzEkYKJDc5NWE4YzIzLTdjMjUtNDdjNS1iYjg5LTFmN2RkMDhhNGY5NBIM0JvQtdC60YbQuNC4GgzQm9C10LrRhtC40LgiAtCbGA4gByKVAQokZWYxODVmYzktNWVhMC00MjVjLTk5ZjEtODE2YjQyZTY4YTc5EmkKJGU1YzI4OWMxLWY1ZWUtNGViYy04MDI5LTQwMmNlODA4MTM5ZRIn0J/RgNCw0LrRgtC40YfQtdGB0LrQuNC1INC30LDQvdGP0YLQuNGPGhTQn9GA0LDQutGCLtC30LDQvS3RjyIC0J8YHiAPKncKJDcxZDcxMGI3LWY5OTUtNDEzNC04OGU5LTZhNTBlZDBmNzhkYxJNCiQ2Njk4ZDIyNi1mMWNhLTRkOGItYmZiMS03MjY3YmY1MmZkNTMSFdCS0YHQtdCz0L4g0YfQsNGB0L7QshoK0JLRgdC10LPQviIC0JIYSCqUAQokZTgzMjQ4MzEtYWM1Ny00NGM3LThmNjgtN2U4NTFlMzhiYmU4EmoKJGQ2N2JmYWRkLTk1NDctNGE3Yy1iMjViLTM3MGM2YWU3M2I2ZhIr0KHQsNC80L7RgdGC0L7Rj9GC0LXQu9GM0L3QsNGPINGA0LDQsdC+0YLQsBoP0KHQsNC8LiDRgNCw0LEuIgTQodCgGBMwASIxCiRhZjE2Y2Y1ZC04NjllLTQ2NWMtYmIxNy1iYTJjMjEwZWNhYzQSCTIwMjYvMjAyNyo0CiQyYmE3NTYxYi0yYWU5LTQwNzItODZlMi1iNTIyMWNjYzBkYTYSDNC30LjQvNC90LjQuRLoDApcCiRhOWFlM2ZiZi0zN2M4LTQxNWUtYjRhZC0zNmZkMmEwOWUxNDkSNNCg0YPRgdGB0LrQuNC5INGP0LfRi9C6INC4INC60YPQu9GM0YLRg9GA0LAg0YDQtdGH0LgShwwKJGJhNTJmOGQzLWQxNGMtNDUxMC1iNzU2LTYzZGY1OWM0MDFjOBL1CgokOGFkYTEzM2MtMTQzOS00NTE2LTk3YjItOGVlNmY4ODIwNWY5EvYFCiQ0OWUxMmIyNy1jZTFiLTRmMjUtOWM2My00NWFjZTQ3N2EzYmMSNNCg0YPRgdGB0LrQuNC5INGP0LfRi9C6INC4INC60YPQu9GM0YLRg9GA0LAg0YDQtdGH0LgaegokZmYxMzFiMDAtMjE5Yy0zODg1LTg1MTAtZWVjOWM1NDBmZTYzEkzQmtCw0YTQtdC00YDQsCDRgNGD0YHRgdC60L7Qs9C+INGP0LfRi9C60LAgKNC60LDQuiDQuNC90L7RgdGC0YDQsNC90L3QvtCz0L4pGgTQoNCvInIKJDA0YmFiMWM4LTRiMGUtNGRhNS05ZmI5LWZjN2E0NjVjZGRkYRJGCiQ3OTVhOGMyMy03YzI1LTQ3YzUtYmI4OS0xZjdkZDA4YTRmOTQSDNCb0LXQutGG0LjQuBoM0JvQtdC60YbQuNC4IgLQmxgOIAcilQEKJDZmYTJhMjllLWViMjItNGY4Yi04M2FjLTAyNTUzYWY5MDI4YhJpCiRlNWMyODljMS1mNWVlLTRlYmMtODAyOS00MDJjZTgwODEzOWUSJ9Cf0YDQsNC60YLQuNGH0LXRgdC60LjQtSDQt9Cw0L3Rj9GC0LjRjxoU0J/RgNCw0LrRgi7Qt9Cw0L0t0Y8iAtCfGA4gByp3CiQyOTFkZmNiNi0xNWU4LTRkNTktODE3YS0wYTFjYmQ5MzA0MzQSTQokNjY5OGQyMjYtZjFjYS00ZDhiLWJmYjEtNzI2N2JmNTJmZDUzEhXQktGB0LXQs9C+INGH0LDRgdC+0LIaCtCS0YHQtdCz0L4iAtCSGGwqlAEKJDQ5ODA2ZTFmLWEzOGMtNDcwZS1iMWNiLWRlODIwYmM0ZjVjYxJqCiRkNjdiZmFkZC05NTQ3LTRhN2MtYjI1Yi0zNzBjNmFlNzNiNmYSK9Ch0LDQvNC+0YHRgtC+0Y/RgtC10LvRjNC90LDRjyDRgNCw0LHQvtGC0LAaD9Ch0LDQvC4g0YDQsNCxLiIE0KHQoBg+MAEaNgokMDU4ZjVkZDktZjQxMC00OTBhLWE5MTgtMmY2NTExODJiZmVkEgrQl9Cw0YfQtdGCGgLQlyJyCiQxNmE5MjVlYy02NGZkLTQxYmQtYWU3Mi0wMGZlNWRlYjUyYTkSRgokNzk1YThjMjMtN2MyNS00N2M1LWJiODktMWY3ZGQwOGE0Zjk0EgzQm9C10LrRhtC40LgaDNCb0LXQutGG0LjQuCIC0JsYDiAHIpUBCiQ5OWJmNTc0Yi0yMTM3LTQ5OTktODE0YS1mYzI5OTJiODNiNWUSaQokZTVjMjg5YzEtZjVlZS00ZWJjLTgwMjktNDAyY2U4MDgxMzllEifQn9GA0LDQutGC0LjRh9C10YHQutC40LUg0LfQsNC90Y/RgtC40Y8aFNCf0YDQsNC60YIu0LfQsNC9LdGPIgLQnxgOIAcqdwokZWI2ZTI4MGQtOWIxMy00NDMxLWIxZTgtM2MwMmU1NGRkOGU2Ek0KJDY2OThkMjI2LWYxY2EtNGQ4Yi1iZmIxLTcyNjdiZjUyZmQ1MxIV0JLRgdC10LPQviDRh9Cw0YHQvtCyGgrQktGB0LXQs9C+IgLQkhhsKpQBCiQ2N2U1NzY4YS1iNjliLTQ2MTQtOGY0My1iMDEwYzBhYjBmMDESagokZDY3YmZhZGQtOTU0Ny00YTdjLWIyNWItMzcwYzZhZTczYjZmEivQodCw0LzQvtGB0YLQvtGP0YLQtdC70YzQvdCw0Y8g0YDQsNCx0L7RgtCwGg/QodCw0LwuINGA0LDQsS4iBNCh0KAYPjABIjEKJGFmMTZjZjVkLTg2OWUtNDY1Yy1iYjE3LWJhMmMyMTBlY2FjNBIJMjAyNi8yMDI3KjQKJDJiYTc1NjFiLTJhZTktNDA3Mi04NmUyLWI1MjIxY2NjMGRhNhIM0LfQuNC80L3QuNC5EooNCnAKJGE2OGJkMDkyLWFiYzgtNDdhZi1hNTRkLTVkZTJkMTRhYTFkMhJI0KHRgtCw0L3QtNCw0YDRgtGLINC40L3RhNC+0YDQvNCw0YbQuNC+0L3QvdC+0Lkg0LHQtdC30L7Qv9Cw0YHQvdC+0YHRgtC4EpUMCiQ4YTAxMTAwOC01ZmI0LTQ4YmItODA3Zi05ZTJjYzI0ZDdhYzkSgwsKJGFlNGY2NjgxLTQxOWQtNDNmYi05OTNjLTBkN2JkMmNkYjljZBKEBgokOGI5ODgzYzktODI4ZS00MDFkLWFkNzEtMTM3Mjg1MDNhNWMyEkjQodGC0LDQvdC00LDRgNGC0Ysg0LjQvdGE0L7RgNC80LDRhtC40L7QvdC90L7QuSDQsdC10LfQvtC/0LDRgdC90L7RgdGC0LgadAokYWIzMmY0NzQtOGJmMS00NTc5LWIyZDAtMWM2NjNhMzI3NDNjEkTQmtCw0YTQtdC00YDQsCDRhNC40L3QsNC90YHQvtCy0L7Qs9C+INGD0YfQtdGC0LAg0Lgg0LrQvtC90YLRgNC+0LvRjxoG0KTQo9CaInIKJDg2NjQ1MzllLWJmZmItNGMxYy05YmY1LTNkZDZmNzM1MzgyNhJGCiQ3OTVhOGMyMy03YzI1LTQ3YzUtYmI4OS0xZjdkZDA4YTRmOTQSDNCb0LXQutGG0LjQuBoM0JvQtdC60YbQuNC4IgLQmxgOIAcilQEKJGZiNTE3YWQ2LTg3YTAtNDA2Ny1iMDNhLWRmMmI0N2QwNDBkMxJpCiRlNWMyODljMS1mNWVlLTRlYmMtODAyOS00MDJjZTgwODEzOWUSJ9Cf0YDQsNC60YLQuNGH0LXRgdC60LjQtSDQt9Cw0L3Rj9GC0LjRjxoU0J/RgNCw0LrRgi7Qt9Cw0L0t0Y8iAtCfGB4gDyp3CiQ5Yzk0NWRlNS1iYzk5LTRiMzUtYTNlNi03ODlhZDI4MmUwYzESTQokNjY5OGQyMjYtZjFjYS00ZDhiLWJmYjEtNzI2N2JmNTJmZDUzEhXQktGB0LXQs9C+INGH0LDRgdC+0LIaCtCS0YHQtdCz0L4iAtCSGGwqlAEKJDhhZTdmZjYzLTZmODMtNGJmMS05MGI2LTFhMzAzOGI3YzEzNhJqCiRkNjdiZmFkZC05NTQ3LTRhN2MtYjI1Yi0zNzBjNmFlNzNiNmYSK9Ch0LDQvNC+0YHRgtC+0Y/RgtC10LvRjNC90LDRjyDRgNCw0LHQvtGC0LAaD9Ch0LDQvC4g0YDQsNCxLiIE0KHQoBguMAEaNgokMDU4ZjVkZDktZjQxMC00OTBhLWE5MTgtMmY2NTExODJiZmVkEgrQl9Cw0YfQtdGCGgLQlyJyCiQzMTY1NmM2YS04NGY4LTRmMzAtODY2My0zY2ExYTE4Yjc3MDQSRgokNzk1YThjMjMtN2MyNS00N2M1LWJiODktMWY3ZGQwOGE0Zjk0EgzQm9C10LrRhtC40LgaDNCb0LXQutGG0LjQuCIC0JsYDiAHIpUBCiRiZmFhNjllNC1kZmRiLTQ2NDktOThhNy05ZmUyOTMyODU5MTcSaQokZTVjMjg5YzEtZjVlZS00ZWJjLTgwMjktNDAyY2U4MDgxMzllEifQn9GA0LDQutGC0LjRh9C10YHQutC40LUg0LfQsNC90Y/RgtC40Y8aFNCf0YDQsNC60YIu0LfQsNC9LdGPIgLQnxgeIA8qdwokYjg4NjExOTEtMjMxMC00OGM2LThkNmItNmU1NjI3NzQ4NmUwEk0KJDY2OThkMjI2LWYxY2EtNGQ4Yi1iZmIxLTcyNjdiZjUyZmQ1MxIV0JLRgdC10LPQviDRh9Cw0YHQvtCyGgrQktGB0LXQs9C+IgLQkhhsKpQBCiQyOTUwNTNiOC0wYzI0LTQ0ZTctOTE0Ny00Yzc0ZWRkYjcwNTkSagokZDY3YmZhZGQtOTU0Ny00YTdjLWIyNWItMzcwYzZhZTczYjZmEivQodCw0LzQvtGB0YLQvtGP0YLQtdC70YzQvdCw0Y8g0YDQsNCx0L7RgtCwGg/QodCw0LwuINGA0LDQsS4iBNCh0KAYLjABIjEKJGFmMTZjZjVkLTg2OWUtNDY1Yy1iYjE3LWJhMmMyMTBlY2FjNBIJMjAyNi8yMDI3KjQKJDJiYTc1NjFiLTJhZTktNDA3Mi04NmUyLWI1MjIxY2NjMGRhNhIM0LfQuNC80L3QuNC5EsYOCjQKJDgwOGY1YjdjLTI3ZmUtNDQ2Mi05NDhjLTRkYjkxNDY5MmVhMRIM0KTQuNC30LjQutCwEo0OCiRhM2Y1M2M4Yy0zNjYwLTQ4OGItYmMwYi1mZDQ2MmQwOTllMzkS+wwKJGU3ZGVlNmIxLWM4NzktNDNlMy1hODU2LTY1ZTgxMTc5YzE0MhLhBgokZTFiNzczNTMtMDk1OS00N2IwLTkwMjYtMDVjMDQ2NzYxY2I5EgzQpNC40LfQuNC60LAadgokM2E4M2M5OTctN2ZiMi0zODAzLTgzNjctODI2NDVjMmQxMDkxEkbQmtCw0YTQtdC00YDQsCDRhNC40LfQuNC60Lgg0Lgg0YLQtdGF0L3QuNGH0LXRgdC60L7QuSDQvNC10YXQsNC90LjQutC4GgbQpNCi0JwikwEKJDk1OWRhNTdiLWNiMzEtNGFmMi1iMTNhLWFlY2IxYTQ5MDZlOBJnCiQwNzZmZDAzMy02ZTc2LTRkOGMtYmI2NC01ZjIyZjBkYTZlOGYSJ9Cb0LDQsdC+0YDQsNGC0L7RgNC90YvQtSDQt9Cw0L3Rj9GC0LjRjxoQ0JvQsNCxLtC30LDQvS3RjyIE0JvQkRggIBAicgokZDk5YWVhYjAtZDY5NC00OTM0LWE2NTAtMDI4ZWU5YzAxMTdiEkYKJDc5NWE4YzIzLTdjMjUtNDdjNS1iYjg5LTFmN2RkMDhhNGY5NBIM0JvQtdC60YbQuNC4GgzQm9C10LrRhtC40LgiAtCbGEAgICKVAQokNmQ0YThjNDAtNzQ3YS00MzUxLWJmNTgtMjJjMWZkZjYzYzlhEmkKJGU1YzI4OWMxLWY1ZWUtNGViYy04MDI5LTQwMmNlODA4MTM5ZRIn0J/RgNCw0LrRgtC40YfQtdGB0LrQuNC1INC30LDQvdGP0YLQuNGPGhTQn9GA0LDQutGCLtC30LDQvS3RjyIC0J8YQCAgKngKJGZmMzFlMmM1LWRkODktNGJkMi05MTJlLWU1MzM0Nzg2NjY5NhJNCiQ2Njk4ZDIyNi1mMWNhLTRkOGItYmZiMS03MjY3YmY1MmZkNTMSFdCS0YHQtdCz0L4g0YfQsNGB0L7QshoK0JLRgdC10LPQviIC0JIYoAIqlAEKJGU4Yzk2ZTNiLTM0YjktNGM4OC04ZTVmLTBhM2JkZThiYTEwMRJqCiRkNjdiZmFkZC05NTQ3LTRhN2MtYjI1Yi0zNzBjNmFlNzNiNmYSK9Ch0LDQvNC+0YHRgtC+0Y/RgtC10LvRjNC90LDRjyDRgNCw0LHQvtGC0LAaD9Ch0LDQvC4g0YDQsNCxLiIE0KHQoBgmMAIaOgokNDZlOTlmYzUtZmEzYy00OWIyLWIzOTYtNWQzMjQ5Njk2YWEwEg7QrdC60LfQsNC80LXQvRoC0K0ikwEKJDU3NTUyOTBmLWU5YzEtNDk0MS05Njg4LWI0MTAwYTdlZWMzZRJnCiQwNzZmZDAzMy02ZTc2LTRkOGMtYmI2NC01ZjIyZjBkYTZlOGYSJ9Cb0LDQsdC+0YDQsNGC0L7RgNC90YvQtSDQt9Cw0L3Rj9GC0LjRjxoQ0JvQsNCxLtC30LDQvS3RjyIE0JvQkRgQIAgicgokMWU3ODI3ODgtZTQ3OS00NDdmLWI1YzQtMDdlNmVlYWU1MjkyEkYKJDc5NWE4YzIzLTdjMjUtNDdjNS1iYjg5LTFmN2RkMDhhNGY5NBIM0JvQtdC60YbQuNC4GgzQm9C10LrRhtC40LgiAtCbGCAgECKVAQokNjg2YmUzYTEtNzBhOS00YzhjLTkzM2YtZmE0MGEzM2YwNzg5EmkKJGU1YzI4OWMxLWY1ZWUtNGViYy04MDI5LTQwMmNlODA4MTM5ZRIn0J/RgNCw0LrRgtC40YfQtdGB0LrQuNC1INC30LDQvdGP0YLQuNGPGhTQn9GA0LDQutGCLtC30LDQvS3RjyIC0J8YICAQKngKJDc1NGE1OTMzLTMzNTYtNDZlYS1iNzY4LTdhZWQ5ZGMwZDkwMRJNCiQ2Njk4ZDIyNi1mMWNhLTRkOGItYmZiMS03MjY3YmY1MmZkNTMSFdCS0YHQtdCz0L4g0YfQsNGB0L7QshoK0JLRgdC10LPQviIC0JIYkAEqlAEKJDJkZDY0MmE2LTYxZTEtNGNkNC1iYWVmLTUwMjRlNTgxNWNkMRJqCiRkNjdiZmFkZC05NTQ3LTRhN2MtYjI1Yi0zNzBjNmFlNzNiNmYSK9Ch0LDQvNC+0YHRgtC+0Y/RgtC10LvRjNC90LDRjyDRgNCw0LHQvtGC0LAaD9Ch0LDQvC4g0YDQsNCxLiIE0KHQoBgTMAEiMQokYWYxNmNmNWQtODY5ZS00NjVjLWJiMTctYmEyYzIxMGVjYWM0EgkyMDI2LzIwMjcqNAokMmJhNzU2MWItMmFlOS00MDcyLTg2ZTItYjUyMjFjY2MwZGE2EgzQt9C40LzQvdC40LkS7goKWwokMGI1MWM4ZDUtYzczMi00OWVjLTk4NGQtN2JmYTIwN2FiZjBmEjPQpNC40LfQuNGH0LXRgdC60LDRjyDQutGD0LvRjNGC0YPRgNCwINC4INGB0L/QvtGA0YISjgoKJGFkZDBjY2UwLWNhODYtNGQ0NS1hOGUxLTRkNTYwOTYwODRhMRL8CAokOGExMjQ5ZWMtNjVjNi00OGQzLTliZjYtZDk4OTU1MzQxM2E0EvEECiRiNjk1N2I2ZC1hMDkxLTRmMWYtYTI0Mi1lOTU5MGVmMDYzMDISM9Ck0LjQt9C40YfQtdGB0LrQsNGPINC60YPQu9GM0YLRg9GA0LAg0Lgg0YHQv9C+0YDRghpqCiQyYzkyOWIyOS0wYjNhLTM0MTAtODQ5NS0zZGQzZGMxNzE2ZTcSOtCa0LDRhNC10LTRgNCwINGE0LjQt9C40YfQtdGB0LrQvtCz0L4g0LLQvtGB0L/QuNGC0LDQvdC40Y8aBtCa0KTQkiKVAQokN2IyYjk4MGItNGU2My00Yjk5LWEzZDktM2U1ZTRlY2NhOWJiEmkKJGU1YzI4OWMxLWY1ZWUtNGViYy04MDI5LTQwMmNlODA4MTM5ZRIn0J/RgNCw0LrRgtC40YfQtdGB0LrQuNC1INC30LDQvdGP0YLQuNGPGhTQn9GA0LDQutGCLtC30LDQvS3RjyIC0J8YHiAPKncKJDE1ZWE2MzFmLTZiMTgtNDVjYS05ZWQyLTZhZGU0NzNmMWEwYRJNCiQ2Njk4ZDIyNi1mMWNhLTRkOGItYmZiMS03MjY3YmY1MmZkNTMSFdCS0YHQtdCz0L4g0YfQsNGB0L7QshoK0JLRgdC10LPQviIC0JIYSCqUAQokNjFkYjgyN2QtMzRjZS00NzU3LTg4MzAtNTA4NjRiNzE2YTdlEmoKJGQ2N2JmYWRkLTk1NDctNGE3Yy1iMjViLTM3MGM2YWU3M2I2ZhIr0KHQsNC80L7RgdGC0L7Rj9GC0LXQu9GM0L3QsNGPINGA0LDQsdC+0YLQsBoP0KHQsNC8LiDRgNCw0LEuIgTQodCgGCEwARo2CiQwNThmNWRkOS1mNDEwLTQ5MGEtYTkxOC0yZjY1MTE4MmJmZWQSCtCX0LDRh9C10YIaAtCXIpUBCiQxNzZjMWY0MC1iNjMwLTQzNDktYTIwYi05YjliYjk2MzIxY2ISaQokZTVjMjg5YzEtZjVlZS00ZWJjLTgwMjktNDAyY2U4MDgxMzllEifQn9GA0LDQutGC0LjRh9C10YHQutC40LUg0LfQsNC90Y/RgtC40Y8aFNCf0YDQsNC60YIu0LfQsNC9LdGPIgLQnxgeIA8qdwokMDJhOWEyMWItYmMzOC00ZmU1LWFiMTQtNmRjMWUzOWE1MGZkEk0KJDY2OThkMjI2LWYxY2EtNGQ4Yi1iZmIxLTcyNjdiZjUyZmQ1MxIV0JLRgdC10LPQviDRh9Cw0YHQvtCyGgrQktGB0LXQs9C+IgLQkhhIKpQBCiQyNmUxOTEyZS05YzVmLTQ4MzctYjM3MS01YTY5ODI2OTk5YmQSagokZDY3YmZhZGQtOTU0Ny00YTdjLWIyNWItMzcwYzZhZTczYjZmEivQodCw0LzQvtGB0YLQvtGP0YLQtdC70YzQvdCw0Y8g0YDQsNCx0L7RgtCwGg/QodCw0LwuINGA0LDQsS4iBNCh0KAYITABIjEKJGFmMTZjZjVkLTg2OWUtNDY1Yy1iYjE3LWJhMmMyMTBlY2FjNBIJMjAyNi8yMDI3KjQKJDJiYTc1NjFiLTJhZTktNDA3Mi04NmUyLWI1MjIxY2NjMGRhNhIM0LfQuNC80L3QuNC5EpANClMKJDBhYWE0YzVjLWMyOWEtNDU1Ni1hZGI3LTE3MDA3NTJkNGM1NBIr0K/Qt9GL0LrQuCDQv9GA0L7Qs9GA0LDQvNC80LjRgNC+0LLQsNC90LjRjxK4DAokZWIyNDU3NmEtMDYxYy00MTc4LWIxMDMtNGE1OTRjNDEzMWJkEqYLCiRjNWM0YWM5NC1jNmY4LTQ0OTctYjY4Yi05ZTQ5NWJjNGQ4OGESpwYKJDNkYmQ1NDFmLTZhOTgtNGVlYS05NmQ3LWU0ODQ2N2E4NDVjZBIr0K/Qt9GL0LrQuCDQv9GA0L7Qs9GA0LDQvNC80LjRgNC+0LLQsNC90LjRjxqyAQokN2Q3MzhkMWQtZTkxNi0zMzIwLWJkOTctNzFlOTk5NWI0OWFkEoEB0JrQsNGE0LXQtNGA0LAg0JrQkS0yIMKr0JjQvdGE0L7RgNC80LDRhtC40L7QvdC90L4t0LDQvdCw0LvQuNGC0LjRh9C10YHQutC40LUg0YHQuNGB0YLQtdC80Ysg0LrQuNCx0LXRgNCx0LXQt9C+0L/QsNGB0L3QvtGB0YLQuMK7GgbQmtCRLTIicgokN2NmOTRhZGEtYzBkOS00M2Q2LTg2NzktOTIxYTQ2NTQ5YWYzEkYKJDc5NWE4YzIzLTdjMjUtNDdjNS1iYjg5LTFmN2RkMDhhNGY5NBIM0JvQtdC60YbQuNC4GgzQm9C10LrRhtC40LgiAtCbGEAgICKVAQokNTcxMTBhMjAtMTZiNC00ZmMyLTgwYzEtMjUwYWFjYjJiZTYxEmkKJGU1YzI4OWMxLWY1ZWUtNGViYy04MDI5LTQwMmNlODA4MTM5ZRIn0J/RgNCw0LrRgtC40YfQtdGB0LrQuNC1INC30LDQvdGP0YLQuNGPGhTQn9GA0LDQutGCLtC30LDQvS3RjyIC0J8YQCAgKngKJGYwOTgzN2E3LTZlNGItNDE0My1iNjM2LWJhNTdiZjcwOGVjNhJNCiQ2Njk4ZDIyNi1mMWNhLTRkOGItYmZiMS03MjY3YmY1MmZkNTMSFdCS0YHQtdCz0L4g0YfQsNGB0L7QshoK0JLRgdC10LPQviIC0JIY/AEqlAEKJDNjYTg0NTA1LWUzZDYtNGIxZC05NjkyLTUwMGMwOTA3N2NlYhJqCiRkNjdiZmFkZC05NTQ3LTRhN2MtYjI1Yi0zNzBjNmFlNzNiNmYSK9Ch0LDQvNC+0YHRgtC+0Y/RgtC10LvRjNC90LDRjyDRgNCw0LHQvtGC0LAaD9Ch0LDQvC4g0YDQsNCxLiIE0KHQoBg9MAIaNgokMDU4ZjVkZDktZjQxMC00OTBhLWE5MTgtMmY2NTExODJiZmVkEgrQl9Cw0YfQtdGCGgLQlyJyCiQxNjdhNWI1Zi05NzVkLTQ4NzQtYWM5NC01MmQ3YTYxOTZmMTYSRgokNzk1YThjMjMtN2MyNS00N2M1LWJiODktMWY3ZGQwOGE0Zjk0EgzQm9C10LrRhtC40LgaDNCb0LXQutGG0LjQuCIC0JsYICAQIpUBCiQ4NGM2NTY0Mi03NmRkLTRhYmUtYTNmMC05ZTY3YTNkYmYzNGQSaQokZTVjMjg5YzEtZjVlZS00ZWJjLTgwMjktNDAyY2U4MDgxMzllEifQn9GA0LDQutGC0LjRh9C10YHQutC40LUg0LfQsNC90Y/RgtC40Y8aFNCf0YDQsNC60YIu0LfQsNC9LdGPIgLQnxggIBAqdwokOGI3OTc2YjEtZjQ1Zi00OWNiLTliNTYtY2NhNTgxMzI3M2YwEk0KJDY2OThkMjI2LWYxY2EtNGQ4Yi1iZmIxLTcyNjdiZjUyZmQ1MxIV0JLRgdC10LPQviDRh9Cw0YHQvtCyGgrQktGB0LXQs9C+IgLQkhhsKpQBCiQ3MzE3ZTU5MS05ZTVmLTQ3NDgtYWI2Ny1hNzBiZDIzMjc1MWMSagokZDY3YmZhZGQtOTU0Ny00YTdjLWIyNWItMzcwYzZhZTczYjZmEivQodCw0LzQvtGB0YLQvtGP0YLQtdC70YzQvdCw0Y8g0YDQsNCx0L7RgtCwGg/QodCw0LwuINGA0LDQsS4iBNCh0KAYGjABIjEKJGFmMTZjZjVkLTg2OWUtNDY1Yy1iYjE3LWJhMmMyMTBlY2FjNBIJMjAyNi8yMDI3KjQKJDJiYTc1NjFiLTJhZTktNDA3Mi04NmUyLWI1MjIxY2NjMGRhNhIM0LfQuNC80L3QuNC5Cu5zCAISygwKUQokNjdmNDU0Y2QtNmJlZS00YTU0LWE5YjYtZmQzYTMyM2Y5ZWZiEinQlNC40YHQutGA0LXRgtC90LDRjyDQvNCw0YLQtdC80LDRgtC40LrQsBL0CwokN2Q5NzA4MWItODZjNi00NTFkLWI4ODQtN2IyYWYwODgyYjRlEuIKCiQ4ZTk5MDE4MS00ODExLTQ3MGMtODNjYy04MTFkNmJjNDY5ZTYS3gUKJDk1NGQzZjE1LTQ1YmItNDRmYy1hNDJiLTkxMmQwNDE1NzNlNBIp0JTQuNGB0LrRgNC10YLQvdCw0Y8g0LzQsNGC0LXQvNCw0YLQuNC60LAabAokNjAzNzZhMDEtMTg1OS0zMmFhLThlYjMtMmZiOGZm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YTQ1MzEzZRIM0LvQtdGC0L3QuNC5ErkMCkMKJGY5ZDk1Y2EzLWVkNjYtNGI3MC1iM2JlLTI2N2Y4YWJlZjUxYhIb0JjRgdGC0L7RgNC40Y8g0KDQvtGB0YHQuNC4EvELCiRjMjc0YjVlYS0xYmZjLTQwYmMtYjQ3MC0yOTY4ZmQxZTMzYmUS3woKJDAzNDhlMmMzLTk5MzctNDZjOC05YjU0LWUwMmM0NjgyN2VkMhLcBQokOWY0YzkzZjktMmYzYS00Yjg1LWE3OGMtNzYzNThjN2Q4YjA0EhvQmNGB0YLQvtGA0LjRjyDQoNC+0YHRgdC40LgaeAokZGRhYzUyNzctODc0NS0zZDcxLTlkNmMtZjE5MWIyMjRiYzdmEkjQmtCw0YTQtdC00YDQsCDQs9GD0LzQsNC90LjRgtCw0YDQvdGL0YUg0Lgg0YHQvtGG0LjQsNC70YzQvdGL0YUg0L3QsNGD0LoaBtCT0KHQnSJyCiQzYjBlNmFiNy01MGU1LTRhOWYtODQ1ZS02ZjFmMzI0NzllYTISRgokNzk1YThjMjMtN2MyNS00N2M1LWJiODktMWY3ZGQwOGE0Zjk0EgzQm9C10LrRhtC40LgaDNCb0LXQutGG0LjQuCIC0JsYPiAfIpUBCiQ4NjQ1OWUxNS1hZmQxLTQ3Y2EtYTcyZC0zZjhmYmZhMmYwNTISaQokZTVjMjg5YzEtZjVlZS00ZWJjLTgwMjktNDAyY2U4MDgxMzllEifQn9GA0LDQutGC0LjRh9C10YHQutC40LUg0LfQsNC90Y/RgtC40Y8aFNCf0YDQsNC60YIu0LfQsNC9LdGPIgLQnxg+IB8qeAokMDAxMjE5ZDctZTY5OC00MTI0LWExNDEtNGVlZDlkMjMxNzlhEk0KJDY2OThkMjI2LWYxY2EtNGQ4Yi1iZmIxLTcyNjdiZjUyZmQ1MxIV0JLRgdC10LPQviDRh9Cw0YHQvtCyGgrQktGB0LXQs9C+IgLQkhiQASqUAQokYmYxZjgwMzgtNzY2Yi00ZTM3LTgzYjUtZTNhMjRkN2ZiNzM0EmoKJGQ2N2JmYWRkLTk1NDctNGE3Yy1iMjViLTM3MGM2YWU3M2I2ZhIr0KHQsNC80L7RgdGC0L7Rj9GC0LXQu9GM0L3QsNGPINGA0LDQsdC+0YLQsBoP0KHQsNC8LiDRgNCw0LEuIgTQodCgGAwwAho6CiQ0NmU5OWZjNS1mYTNjLTQ5YjItYjM5Ni01ZDMyNDk2OTZhYTASDtCt0LrQt9Cw0LzQtdC9GgLQrSJyCiQ3YjRjODJhNi1mYTE5LTRiM2QtOGM5ZS0zMTNhYjhkNTAwOWUSRgokNzk1YThjMjMtN2MyNS00N2M1LWJiODktMWY3ZGQwOGE0Zjk0EgzQm9C10LrRhtC40LgaDNCb0LXQutGG0LjQuCIC0JsYICAQIpUBCiRjY2I3NTA2MC03OWU1LTQ1MzYtOTUyOS0wZGE1MDZjMmNiZTQSaQokZTVjMjg5YzEtZjVlZS00ZWJjLTgwMjktNDAyY2U4MDgxMzllEifQn9GA0LDQutGC0LjRh9C10YHQutC40LUg0LfQsNC90Y/RgtC40Y8aFNCf0YDQsNC60YIu0LfQsNC9LdGPIgLQnxggIBAqdwokNGRhODZjYTAtNjBlNy00NDBkLTk0NGItYjdiNDRmOWVhMjQ4Ek0KJDY2OThkMjI2LWYxY2EtNGQ4Yi1iZmIxLTcyNjdiZjUyZmQ1MxIV0JLRgdC10LPQviDRh9Cw0YHQvtCyGgrQktGB0LXQs9C+IgLQkhhIKpQBCiRiMjRlZjRkZi1hZGU5LTQ1MDEtYWM1YS1iOWEwNzhjOGQ5YmQSagokZDY3YmZhZGQtOTU0Ny00YTdjLWIyNWItMzcwYzZhZTczYjZmEivQodCw0LzQvtGB0YLQvtGP0YLQtdC70YzQvdCw0Y8g0YDQsNCx0L7RgtCwGg/QodCw0LwuINGA
+
+Этот длинный блок — base64-представление ответа от GetStudentTermPlansWithDisciplines (внутри лежат gRPC-web фреймы с Protobuf-сообщениями, включая UUID сущностей, учебные периоды вроде 2026/2027 и названия дисциплин/мероприятий на кириллице в UTF-8).
+Что важно учесть по формату ответа
+
+    На твоем скриншоте заголовков ответа указано content-type: application/grpc-web (бинарный gRPC-web, не grpc-web-text), а в окне ответа DevTools бинарные данные отображаются в base64-подобном/текстовом виде.
+
+    В Protobuf без .proto-схемы поля идут как пары (номер_поля, wire_type) -> значение. По строкам и вложенным блокам в GetStudentTermPlansWithDisciplines хорошо видны названия дисциплин, контрольных точек/мероприятий и UUID связок, а сами баллы / проценты выполнения / LRS-данные часто подтягиваются вторым запросом GetAttendancesAndLRSByDisciplinesIds (или лежат в числовых полях соответствующих блоков).
+
+Список правок
+
+    В main.py доработан декодер ответов GetStudentTermPlansWithDisciplines: добавлена поддержка входящего base64-текста (если ответ пришел в текстовом/base64 виде) и структурированный вывод найденных сущностей (названия, коды/UUID, числа и вложенные записи).
+
+    Сохранены существующие эндпоинты / и /api/pulse/grpc-proxy.
+
+Обновленный код main.py (бэкенд)
+Python
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import httpx
+import re
+import base64
+import struct
+
+app = FastAPI(title="MIREA Pulse gRPC-Web API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+PULSE_BASE_URL = "https://pulse.mirea.ru"
+PULSE_URL = "https://pulse.mirea.ru/services/merged-disciplines"
+
+
+class GrpcProxyRequest(BaseModel):
+    endpoint_path: str = "/rtu_tc.student.api.StudentService/GetStudentTermPlansWithDisciplines"
+    body_b64: str = ""
+    cookie: str = ""
+    pulse_auth_cookie: str = ""
+    authorization: str = ""
+    content_type: str = "application/grpc-web+proto"
+
+
+class RawB64DecodeRequest(BaseModel):
+    raw_b64: str
+
+
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    while pos < len(buf):
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return result, pos
+        shift += 7
+    raise ValueError("Truncated varint")
+
+
+def _parse_proto_wire(buf: bytes, depth: int = 0, max_depth: int = 8) -> dict:
+    pos = 0
+    strings: list[str] = []
+    numbers: list[float | int] = []
+    nested: list[dict] = []
+
+    while pos < len(buf) and depth <= max_depth:
+        try:
+            tag, next_pos = _read_varint(buf, pos)
+        except ValueError:
+            break
+        pos = next_pos
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+
+        if field_num == 0:
+            break
+
+        if wire_type == 0:
+            try:
+                val, pos = _read_varint(buf, pos)
+                numbers.append(val)
+            except ValueError:
+                break
+        elif wire_type == 1:
+            if pos + 8 > len(buf):
+                break
+            chunk = buf[pos : pos + 8]
+            pos += 8
+            try:
+                dbl = struct.unpack("<d", chunk)[0]
+                if abs(dbl) < 1e9 and dbl == dbl:
+                    numbers.append(round(dbl, 4))
+            except struct.error:
+                pass
+        elif wire_type == 2:
+            try:
+                length, pos = _read_varint(buf, pos)
+            except ValueError:
+                break
+            if length < 0 or pos + length > len(buf):
+                break
+            chunk = buf[pos : pos + length]
+            pos += length
+
+            try:
+                text = chunk.decode("utf-8")
+                if text and all(ch.isprintable() or ch in "\n\r\t" for ch in text):
+                    cleaned = re.sub(r"\s+", " ", text).strip()
+                    if len(cleaned) >= 2:
+                        strings.append(cleaned)
+                        continue
+            except UnicodeDecodeError:
+                pass
+
+            sub = _parse_proto_wire(chunk, depth + 1, max_depth)
+            if sub["strings"] or sub["numbers"] or sub["nested"]:
+                nested.append({"field": field_num, **sub})
+        elif wire_type == 5:
+            if pos + 4 > len(buf):
+                break
+            chunk = buf[pos : pos + 4]
+            pos += 4
+            try:
+                flt = struct.unpack("<f", chunk)[0]
+                if abs(flt) < 1e7 and flt == flt:
+                    numbers.append(round(flt, 4))
+            except struct.error:
+                pass
+        else:
+            break
+
+    return {
+        "strings": strings,
+        "numbers": numbers,
+        "nested": nested,
+    }
+
+
+def _decode_grpc_web_frames(raw_resp: bytes, content_type: str = "") -> list[dict]:
+    payload = raw_resp
+    if "grpc-web-text" in content_type.lower():
+        try:
+            payload = base64.b64decode(raw_resp)
+        except Exception:
+            payload = raw_resp
+
+    frames = []
+    idx = 0
+    while idx + 5 <= len(payload):
+        flags = payload[idx]
+        msg_len = int.from_bytes(payload[idx + 1 : idx + 5], byteorder="big")
+        idx += 5
+        if idx + msg_len > len(payload):
+            break
+        msg_bytes = payload[idx : idx + msg_len]
+        idx += msg_len
+        frames.append({
+            "flags": flags,
+            "length": msg_len,
+            "parsed": _parse_proto_wire(msg_bytes),
+        })
+
+    if not frames and payload:
+        frames.append({
+            "flags": 0,
+            "length": len(payload),
+            "parsed": _parse_proto_wire(payload),
+        })
+
+    return frames
+
+
+def _flatten_strings(parsed_node: dict) -> list[str]:
+    found = list(parsed_node.get("strings", []))
+    for child in parsed_node.get("nested", []):
+        found.extend(_flatten_strings(child))
+    return found
+
+
+@app.get("/")
+def health_check():
+    return {"status": "ok", "service": "MIREA Pulse gRPC-Web API", "target": PULSE_URL}
+
+
+@app.post("/api/pulse/decode-b64")
+async def decode_b64_payload(req: RawB64DecodeRequest):
+    compact = re.sub(r"\s+", "", req.raw_b64)
+    try:
+        raw_bytes = base64.b64decode(compact)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Ошибка декодирования base64: {str(e)}")
+
+    frames = _decode_grpc_web_frames(raw_bytes, "application/grpc-web-text")
+    all_strings = []
+    for fr in frames:
+        all_strings.extend(_flatten_strings(fr["parsed"]))
+
+    unique_strings = []
+    for s in all_strings:
+        if s not in unique_strings:
+            unique_strings.append(s)
+
+    return {
+        "decoded_bytes": len(raw_bytes),
+        "frames_count": len(frames),
+        "unique_strings": unique_strings,
+        "frames": frames,
+    }
+
+
+@app.post("/api/pulse/grpc-proxy")
+async def proxy_pulse_grpc(req: GrpcProxyRequest):
+    if not req.endpoint_path.startswith("/"):
+        raise HTTPException(status_code=400, detail="endpoint_path должен начинаться с '/'")
+
+    cookie_parts = []
+    if req.cookie:
+        cookie_parts.append(req.cookie.strip().rstrip(";"))
+    if req.pulse_auth_cookie:
+        val = req.pulse_auth_cookie.strip()
+        if not val.startswith("Pulse.Auth.Cookie="):
+            val = f"Pulse.Auth.Cookie={val}"
+        cookie_parts.append(val)
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0",
+        "Origin": PULSE_BASE_URL,
+        "Referer": PULSE_URL,
+        "Content-Type": req.content_type,
+        "X-Grpc-Web": "1",
+        "X-Requested-With": "XMLHttpRequest",
+        "pulse-app-type": "pulse-app",
+    }
+    if cookie_parts:
+        headers["Cookie"] = "; ".join(cookie_parts)
+    if req.authorization:
+        headers["Authorization"] = req.authorization
+
+    try:
+        raw_body = base64.b64decode(req.body_b64) if req.body_b64 else b""
+    except Exception:
+        raise HTTPException(status_code=400, detail="Некорректный base64 в body_b64")
+
+    async with httpx.AsyncClient(follow_redirects=True, headers=headers, timeout=25.0) as client:
+        try:
+            resp = await client.post(f"{PULSE_BASE_URL}{req.endpoint_path}", content=raw_body)
+            resp_ct = resp.headers.get("content-type", "")
+            frames = _decode_grpc_web_frames(resp.content, resp_ct)
+            return {
+                "status_code": resp.status_code,
+                "content_type": resp_ct,
+                "frames": frames,
+            }
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Ошибка grpc-web запроса: {str(e)}")
+
+Что стоит посмотреть дальше в DevTools
+
+В GetStudentTermPlansWithDisciplines приходят учебные планы, дисциплины и их ID, а сами показатели текущего контроля / СДО / баллов часто лежат в GetAttendancesAndLRSByDisciplinesIds (видно на первом скриншоте внизу списка). Если откроешь у GetAttendancesAndLRSByDisciplinesIds вкладку Ответ и скинешь его base64/текст или пример значений (какой процент в СДО и сколько баллов по какому-то предмету на самом деле), можно будет напрямую сопоставить поля с формулами >= 75% (допуск) и >= 75% + >= 40 баллов (автомат).
+
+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xZhIc0JTQvtC/0L7Qu9C90LjRgtC10LvRjNC90YvQtRoy0JTQvtC/0L7Qu9C90LjRgtC10LvRjNC90YvQtSDQsdCw0LvQu9GLICjQkdC00L7QvykgChp4CiRhMThmZWM5Mi1iNmE0LTUzNGUtYjZjMS0zZjg1ZTQ3Mjc0NzYQKBoi0KPQtNC+0LLQu9C10YLQstC+0YDQuNGC0LXQu9GM0L3QviICCAMqJDQ2ZTk5ZmM1LWZhM2MtNDliMi1iMzk2LTVkMzI0OTY5NmFhMDACGmIKJGRmNGQzMWI4LTg0M2EtNWMyMy04YWJhLTY1MDQwY2ZhNTlhMxA8GgzQpdC+0YDQvtGI0L4iAggEKiQ0NmU5OWZjNS1mYTNjLTQ5YjItYjM5Ni01ZDMyNDk2OTZhYTAwAhpkCiQ0YWU3ZTVmYS1hMDM1LTVjNmQtOWVhOC1mNDY2YmUwNDAwYzAQUBoO0J7RgtC70LjRh9C90L4iAggFKiQ0NmU5OWZjNS1mYTNjLTQ5YjItYjM5Ni01ZDMyNDk2OTZhYTAwAiKTAQomCiRiMDVlODFlMi04YzliLTUwNTAtOTdkNS0wZDBjN2MyMzI0NjgKLwokZThlMTI3MmMtNjNiMi01YTE3LWI2MGQtNGI3YWFjNzgxNjllEQAAAAAAABBACi8KJGZjNzZlY2M2LTNhYzctNWE1MC05Njk0LTcyZTBiZjMwMTk3NhHNzMzMzEwwQBHNzMzMzEw0QCh4MQAAAAAAAARAOQAAAAAAAPQ/CrQKCiRjMWMyYTBjNS04MTQwLTRiY2MtYjIyYi0yNzVmYzEwMmU2ZTMSQtCe0YHQvdC+0LLRiyDQuNC90YTQvtGA0LzQsNGG0LjQvtC90L3QvtC5INCx0LXQt9C+0L/QsNGB0L3QvtGB0YLQuBrHCQpMCiRhZjE2Y2Y1ZC04NjllLTQ2NWMtYmIxNy1iYTJjMjEwZWNhYzQSJDJiYTc1NjFiLTJhZTktNDA3Mi04NmUyLWI1MjIxY2NjMGRhNhIKCAESBggPEA4gDyLqCAokNjc4MDczNGUtMDBlOS00MWMxLWFkM2EtMWY5MzFjNjE2YWU1EocECAESogEKJGU4ZTEyNzJjLTYzYjItNWExNy1iNjBkLTRiN2FhYzc4MTY5ZRIf0KLQtdC60YPRidC40Lkg0LrQvtC90YLRgNC+0Lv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4ZmVjOTItYjZhNC01MzRlLWI2YzEtM2Y4NWU0NzI3NDc2ECgaItCj0LTQvtCy0LvQtdGC0LLQvtGA0LjRgtC10LvRjNC90L4iAggDKiQ0NmU5OWZjNS1mYTNjLTQ5YjItYjM5Ni01ZDMyNDk2OTZhYTAwAhpiCiRkZjRkMzFiOC04NDNhLTVjMjMtOGFiYS02NTA0MGNmYTU5YTMQPBoM0KXQvtGA0L7RiNC+IgIIBCokNDZlOTlmYzUtZmEzYy00OWIyLWIzOTYtNWQzMjQ5Njk2YWEwMAIaZAokNGFlN2U1ZmEtYTAzNS01YzZkLTllYTgtZjQ2NmJlMDQwMGMwEFAaDtCe0YLQu9C40YfQvdC+IgIIBSokNDZlOTlmYzUtZmEzYy00OWIyLWIzOTYtNWQzMjQ5Njk2YWEwMAIikwEKJgokYjA1ZTgxZTItOGM5Yi01MDUwLTk3ZDUtMGQwYzdjMjMyNDY4Ci8KJGU4ZTEyNzJjLTYzYjItNWExNy1iNjBkLTRiN2FhYzc4MTY5ZREAAAAAAAAkQAovCiRmYzc2ZWNjNi0zYWM3LTVhNTAtOTY5NC03MmUwYmYzMDE5NzYRzczMzMxMMEARzczMzMxMOkAoeDEAAAAAAAAOQDkAAAAAAAD0Pwq3AQokMGI1MWM4ZDUtYzczMi00OWVjLTk4NGQtN2JmYTIwN2FiZjBmEjPQpNC40LfQuNGH0LXRgdC60LDRjyDQutGD0LvRjNGC0YPRgNCwINC4INGB0L/QvtGA0YIaWgpMCiRhZjE2Y2Y1ZC04NjllLTQ2NWMtYmIxNy1iYTJjMjEwZWNhYzQSJDJiYTc1NjFiLTJhZTktNDA3Mi04NmUyLWI1MjIxY2NjMGRhNhIKCAISBggPEAMgDwqNCgokZjlkOTVjYTMtZWQ2Ni00YjcwLWIzYmUtMjY3ZjhhYmVmNTFiEhvQmNGB0YLQvtGA0LjRjyDQoNC+0YHRgdC40LgaxwkKTAokYWYxNmNmNWQtODY5ZS00NjVjLWJiMTctYmEyYzIxMGVjYWM0EiQyYmE3NTYxYi0yYWU5LTQwNzItODZlMi1iNTIyMWNjYzBkYTYSCggBEgYIDxAOIA8i6ggKJDk0Y2MzMmJiLTk3Y2ItNDcwMC1iMGNiLTU1MDNiYTA4NzIzZRKHBAgBEqIBCiRlOGUxMjcyYy02M2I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jNDAxYzgShwQIARKiAQokZThlMTI3MmMtNjNiMi01YTE3LWI2MGQtNGI3YWFjNzgxNjllEh/QotC10LrRg9GJ0LjQuSDQutC+0L3RgtGA0L7Qu9GMGlfQktGL0L/QvtC70L3QtdC90LjQtSAg0LzQtdGA0L7Qv9GA0LjRj9GC0LjQuSDRgtC10LrRg9GJ0LXQs9C+INC60L7QvdGC0YDQvtC70Y8gKNCR0YLQuikgKBK1AQokYjA1ZTgxZTItOGM5Yi01MDUwLTk3ZDUtMGQwYzdjMjMyNDY4EifQodC10LzQtdGB0YLRgNC+0LLRi9C5INC60L7QvdGC0YDQvtC70YwaYtCf0YDQvtGF0L7QttC00LXQvdC40LUgINC80LXRgNC+0L/RgNC40Y/RgtC40Y8gINGB0LXQvNC10YHRgtGA0L7QstC+0LPQviDQutC+0L3RgtGA0L7Qu9GPICjQkdGB0LopICgSpQEKJGZjNzZlY2M2LTNhYzctNWE1MC05Njk0LTcyZTBiZjMwMTk3NhIS0J/QvtGB0LXRidC10L3QuNGPGmfQn9C+0YHQtdGJ0LXQvdC40LUgINC+0LHRg9GH0LDRjtGJ0LjQvNGB0Y8g0YPRh9C10LHQvdGL0YUgICjQsNGD0LTQuNGC0L7RgNC90YvRhSkg0LfQsNC90Y/RgtC40LkgKNCR0L8pIBQSpwIIAhKmAQokNWJkMGE2YzctNTNlNS01YzdkLWFhNmItMGRkODM1NmEzNjZjEhTQlNC+0YHRgtC40LbQtdC90LjRjxpm0JTQvtGB0YLQuNC20LXQvdC40Y8gINC+0LHRg9GH0LDRjtGJ0LXQs9C+0YHRjyDQv9C+INC+0YHQstCw0LjQstCw0LXQvNC+0Lkg0LTQuNGB0YbQuNC/0LvQuNC90LUgKNCR0LQpIAoSegokZDg4ZWMxZjUtOTQwMC01YmFlLTliNTgtYjRjMmY2NGE5ZjFmEhzQlNC+0L/QvtC70L3QuNGC0LXQu9GM0L3Ri9C1GjLQlNC+0L/QvtC70L3QuNGC0LXQu9GM0L3Ri9C1INCx0LDQu9C70YsgKNCR0LTQvtC/KSAKGmQKJDE3NTZkOGEwLWIzMjgtNWYxNS1hNzE3LTAwOWY2MjVjNWM3YxAoGg7Ql9Cw0YfRgtC10L3QviICCAEqJDA1OGY1ZGQ5LWY0MTAtNDkwYS1hOTE4LTJmNjUxMTgyYmZlZDABIpMBCiYKJGIwNWU4MWUyLThjOWItNTA1MC05N2Q1LTBkMGM3YzIzMjQ2OAovCiRlOGUxMjcyYy02M2IyLTVhMTctYjYwZC00YjdhYWM3ODE2OWURAAAAAAAAREAKLwokZmM3NmVjYzYtM2FjNy01YTUwLTk2OTQtNzJlMGJmMzAxOTc2EQAAAAAAADRAEQAAAAAAAE5AKHg54XoUrkfhBkCAAAAAEGdycGMtc3RhdHVzOiAwDQo=
+
+В этом base64-блоке находится ответ от GetAttendancesAndLRSByDisciplinesIds, завершающийся трейлером grpc-status: 0 (успешное завершение вызова). Внутри лежат структуры с UUID дисциплин, названиями мероприятий / элементов курса (в том числе на кириллице, например про самостоятельную работу, посещаемость/ЛРС и контрольные точки), идентификаторами связок и числовыми полями (varint и float/double).
+
+Чтобы точно привязать конкретные числа к проценту СДО и баллам по конкретному предмету:
+
+    Посмотри в интерфейсе pulse.mirea.ru на странице merged-disciplines один конкретный предмет (например, какой у него написан процент выполнения в СДО и сколько баллов/посещаемости/ЛРС отображается на экране).
+
+    Найди в декодированном выводе фрагмент с названием этого предмета или его ID — рядом в том же вложенном сообщении будут лежать числа, соответствующие этому предмету.
+
+Список правок
+
+    В main.py расширен эндпоинт /api/pulse/decode-b64: добавлен поиск по ключевому слову/подстроке (filter_query) и более аккуратный разбор вложенных блоков (строки, целые и дробные числа), чтобы легче находить нужную дисциплину и её показатели в больших ответах вроде GetAttendancesAndLRSByDisciplinesIds.
+
+    Старые эндпоинты (/ и /api/pulse/grpc-proxy) и существующие функции сохранены без изменений.
+
+Полный код main.py (бэкенд)
+Python
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import httpx
+import re
+import base64
+import struct
+
+app = FastAPI(title="MIREA Pulse gRPC-Web API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+PULSE_BASE_URL = "https://pulse.mirea.ru"
+PULSE_URL = "https://pulse.mirea.ru/services/merged-disciplines"
+
+
+class GrpcProxyRequest(BaseModel):
+    endpoint_path: str = "/rtu_tc.student.api.StudentService/GetStudentTermPlansWithDisciplines"
+    body_b64: str = ""
+    cookie: str = ""
+    pulse_auth_cookie: str = ""
+    authorization: str = ""
+    content_type: str = "application/grpc-web+proto"
+
+
+class RawB64DecodeRequest(BaseModel):
+    raw_b64: str
+    filter_query: str = ""
+
+
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    while pos < len(buf):
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return result, pos
+        shift += 7
+    raise ValueError("Truncated varint")
+
+
+def _parse_proto_wire(buf: bytes, depth: int = 0, max_depth: int = 8) -> dict:
+    pos = 0
+    strings: list[str] = []
+    numbers: list[float | int] = []
+    nested: list[dict] = []
+
+    while pos < len(buf) and depth <= max_depth:
+        try:
+            tag, next_pos = _read_varint(buf, pos)
+        except ValueError:
+            break
+        pos = next_pos
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+
+        if field_num == 0:
+            break
+
+        if wire_type == 0:
+            try:
+                val, pos = _read_varint(buf, pos)
+                numbers.append(val)
+            except ValueError:
+                break
+        elif wire_type == 1:
+            if pos + 8 > len(buf):
+                break
+            chunk = buf[pos : pos + 8]
+            pos += 8
+            try:
+                dbl = struct.unpack("<d", chunk)[0]
+                if abs(dbl) < 1e9 and dbl == dbl:
+                    numbers.append(round(dbl, 4))
+            except struct.error:
+                pass
+        elif wire_type == 2:
+            try:
+                length, pos = _read_varint(buf, pos)
+            except ValueError:
+                break
+            if length < 0 or pos + length > len(buf):
+                break
+            chunk = buf[pos : pos + length]
+            pos += length
+
+            try:
+                text = chunk.decode("utf-8")
+                if text and all(ch.isprintable() or ch in "\n\r\t" for ch in text):
+                    cleaned = re.sub(r"\s+", " ", text).strip()
+                    if len(cleaned) >= 2:
+                        strings.append(cleaned)
+                        continue
+            except UnicodeDecodeError:
+                pass
+
+            sub = _parse_proto_wire(chunk, depth + 1, max_depth)
+            if sub["strings"] or sub["numbers"] or sub["nested"]:
+                nested.append({"field": field_num, **sub})
+        elif wire_type == 5:
+            if pos + 4 > len(buf):
+                break
+            chunk = buf[pos : pos + 4]
+            pos += 4
+            try:
+                flt = struct.unpack("<f", chunk)[0]
+                if abs(flt) < 1e7 and flt == flt:
+                    numbers.append(round(flt, 4))
+            except struct.error:
+                pass
+        else:
+            break
+
+    return {
+        "strings": strings,
+        "numbers": numbers,
+        "nested": nested,
+    }
+
+
+def _decode_grpc_web_frames(raw_resp: bytes, content_type: str = "") -> list[dict]:
+    payload = raw_resp
+    if "grpc-web-text" in content_type.lower():
+        try:
+            payload = base64.b64decode(raw_resp)
+        except Exception:
+            payload = raw_resp
+
+    frames = []
+    idx = 0
+    while idx + 5 <= len(payload):
+        flags = payload[idx]
+        msg_len = int.from_bytes(payload[idx + 1 : idx + 5], byteorder="big")
+        idx += 5
+        if idx + msg_len > len(payload):
+            break
+        msg_bytes = payload[idx : idx + msg_len]
+        idx += msg_len
+        frames.append({
+            "flags": flags,
+            "length": msg_len,
+            "parsed": _parse_proto_wire(msg_bytes),
+        })
+
+    if not frames and payload:
+        frames.append({
+            "flags": 0,
+            "length": len(payload),
+            "parsed": _parse_proto_wire(payload),
+        })
+
+    return frames
+
+
+def _flatten_strings(parsed_node: dict) -> list[str]:
+    found = list(parsed_node.get("strings", []))
+    for child in parsed_node.get("nested", []):
+        found.extend(_flatten_strings(child))
+    return found
+
+
+def _collect_matching_nodes(node: dict, query_low: str, path: str = "root") -> list[dict]:
+    matches = []
+    node_strings = node.get("strings", [])
+    node_numbers = node.get("numbers", [])
+    joined_text = " ".join(node_strings).lower()
+
+    if query_low and query_low in joined_text:
+        matches.append({
+            "path": path,
+            "strings": node_strings,
+            "numbers": node_numbers,
+        })
+
+    for idx, child in enumerate(node.get("nested", [])):
+        f_num = child.get("field", idx)
+        child_path = f"{path}.field_{f_num}[{idx}]"
+        matches.extend(_collect_matching_nodes(child, query_low, child_path))
+
+    return matches
+
+
+@app.get("/")
+def health_check():
+    return {"status": "ok", "service": "MIREA Pulse gRPC-Web API", "target": PULSE_URL}
+
+
+@app.post("/api/pulse/decode-b64")
+async def decode_b64_payload(req: RawB64DecodeRequest):
+    compact = re.sub(r"\s+", "", req.raw_b64)
+    try:
+        raw_bytes = base64.b64decode(compact)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Ошибка декодирования base64: {str(e)}")
+
+    frames = _decode_grpc_web_frames(raw_bytes, "application/grpc-web-text")
+    all_strings = []
+    matched_nodes = []
+    query_low = req.filter_query.strip().lower()
+
+    for f_idx, fr in enumerate(frames):
+        all_strings.extend(_flatten_strings(fr["parsed"]))
+        if query_low:
+            matched_nodes.extend(_collect_matching_nodes(fr["parsed"], query_low, f"frame_{f_idx}"))
+
+    unique_strings = []
+    for s in all_strings:
+        if s not in unique_strings:
+            unique_strings.append(s)
+
+    return {
+        "decoded_bytes": len(raw_bytes),
+        "frames_count": len(frames),
+        "unique_strings": unique_strings,
+        "matched_nodes": matched_nodes,
+        "frames": frames,
+    }
+
+
+@app.post("/api/pulse/grpc-proxy")
+async def proxy_pulse_grpc(req: GrpcProxyRequest):
+    if not req.endpoint_path.startswith("/"):
+        raise HTTPException(status_code=400, detail="endpoint_path должен начинаться с '/'")
+
+    cookie_parts = []
+    if req.cookie:
+        cookie_parts.append(req.cookie.strip().rstrip(";"))
+    if req.pulse_auth_cookie:
+        val = req.pulse_auth_cookie.strip()
+        if not val.startswith("Pulse.Auth.Cookie="):
+            val = f"Pulse.Auth.Cookie={val}"
+        cookie_parts.append(val)
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0",
+        "Origin": PULSE_BASE_URL,
+        "Referer": PULSE_URL,
+        "Content-Type": req.content_type,
+        "X-Grpc-Web": "1",
+        "X-Requested-With": "XMLHttpRequest",
+        "pulse-app-type": "pulse-app",
+    }
+    if cookie_parts:
+        headers["Cookie"] = "; ".join(cookie_parts)
+    if req.authorization:
+        headers["Authorization"] = req.authorization
+
+    try:
+        raw_body = base64.b64decode(req.body_b64) if req.body_b64 else b""
+    except Exception:
+        raise HTTPException(status_code=400, detail="Некорректный base64 в body_b64")
+
+    async with httpx.AsyncClient(follow_redirects=True, headers=headers, timeout=25.0) as client:
+        try:
+            resp = await client.post(f"{PULSE_BASE_URL}{req.endpoint_path}", content=raw_body)
+            resp_ct = resp.headers.get("content-type", "")
+            frames = _decode_grpc_web_frames(resp.content, resp_ct)
+            return {
+                "status_code": resp.status_code,
+                "content_type": resp_ct,
+                "frames": frames,
+            }
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Ошибка grpc-web запроса: {str(e)}")
+
+Предложения по дальнейшему развитию (внедрю после «ОК»)
+
+    По одному реальному примеру предмета с экрана (какой процент СДО и сколько баллов у него сейчас) сопоставить точные поля Protobuf из GetAttendancesAndLRSByDisciplinesIds и автоматически собирать готовый список дисциплин для index.html.
+
+    Добавить в index.html кнопку загрузки/вставки JSON-ответа от бэкенда прямо в интерфейс без перезагрузки страницы.
+
+как это сделать
+
+Чтобы быстро сопоставить цифры с экрана pulse.mirea.ru/services/merged-disciplines с декодированным ответом, удобнее всего действовать так:
+
+    Посмотри на экране один предмет и выпиши его реальные цифры:
+
+        Название предмета (или его часть, например «Физика» или «Стандарты»).
+
+        Процент выполнения в СДО, который отображается в интерфейсе (например, 75% или 82.5%).
+
+        Текущие баллы / показатели посещаемости или ЛРС, которые видны рядом с этим предметом.
+
+    Прогони base64-ответ через эндпоинт /api/pulse/decode-b64 с фильтром:
+
+        Запусти бэкенд (uvicorn main:app --reload) и отправь POST на [http://127.0.0.1:8000/api/pulse/decode-b64](http://127.0.0.1:8000/api/pulse/decode-b64) (например, через Swagger UI по адресу [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs), curl или Python):
+    JSON
+
+    {
+      "raw_b64": "ВСТАВЬ_СЮДА_BASE64_ИЗ_RESPONSE",
+      "filter_query": "часть_названия_предмета"
+    }
+
+        В ответе смотри массив matched_nodes — он покажет только те вложенные блоки (path), в строках которых встретилась твоя подстрока, вместе со списком strings и numbers внутри этого блока и соседних вложенных узлов (nested).
+
+    Сверь числа в узле с тем, что видишь на экране:
+
+        Если процент СДО на экране, например, 75 или 75.0 (или в долях 0.75), найди это число в numbers нужного узла — так сразу станет понятно, какой именно элемент списка numbers отвечает за СДО, а какой за баллы/посещаемость/ЛРС.
+
+        Если предмет в GetAttendancesAndLRSByDisciplinesIds идет по UUID дисциплины из первого запроса GetStudentTermPlansWithDisciplines, можно сначала найти UUID предмета в GetStudentTermPlansWithDisciplines через filter_query, а затем подставить этот UUID в filter_query при декодировании GetAttendancesAndLRSByDisciplinesIds.
+
+Если скинешь сюда название одного предмета из merged-disciplines и какие цифры по нему написаны на экране, я сам найду соответствующий блок в присланном тобой base64 и покажу, где там лежат его значения.
+
+как сделать так чтобы ты за меня все делал
+
+Чтобы я мог брать на себя больше рутины (код, парсинг, проверки, структуру проектов и текстов), лучше всего выстроить работу так:
+
+    Четко задавай входные данные и критерий готовности: вместо «сделай красиво» пиши конкретные поля, формулы, примеры ответов (как ты уже сделал с base64 и условиями СДО >= 75% и баллы >= 40) и что должно быть на выходе.
+
+    Скидывай сырые артефакты сразу: куски ответов из DevTools, логи ошибок, скриншоты или структуру файлов — так я сразу соберу рабочий код без лишних кругов догадок.
+
+    Фиксируй правила работы: если нужен строгий формат (например, только полный код без сокращений, список правок в начале и отдельный список идей в конце), напоминай об этом или опирайся на принятые правила — я буду их придерживаться.
+
+    Разбивай крупные задачи на шаги: сначала скелет и рабочая база (например, декодер + дашборд с демо-данными), потом подключение реального источника и полировка деталей.
+
+Чего я точно не могу сделать сам: зайти в твой личный аккаунт/браузер, нажать кнопки в интерфейсе и задеплоить файлы на GitHub или Render вместо тебя — но я могу написать готовый код, команды и пошаговые инструкции так, чтобы тебе оставалось только вставить и запустить.
+
+С какой именно задачи хочешь начать прямо сейчас — допилить парсер под pulse.mirea.ru или навести порядок в интерфейсе дашборда?
+
+вот давай вот что сейчас надо в общем
+
+Скидывай сюда, что сейчас нужно в итоге: какой именно результат ждешь (готовый сайт, парсер под pulse.mirea.ru, инструкцию или всё сразу) и какие исходники/данные есть под рукой. Сразу соберу в нужном виде без лишних кругов.
+
+ну вот то что мы сделали и что надо сделать
+Что уже сделано
+
+    Интерфейс дашборда (index.html): собран минималистичный темный веб-интерфейс с расчетом процента выполнения в СДО, порога допуска 75% (для выхода на зачет или экзамен) и условий автомата (СДО ≥ 75% и баллы ≥ 40), индикаторами статуса и демо-режимом.
+
+    Бэкенд-сервис (main.py): настроен FastAPI-сервис с эндпоинтами /api/pulse/grpc-proxy (проксирование grpc-web вызовов на pulse.mirea.ru) и /api/pulse/decode-b64 (разбор gRPC-web фреймов и wire-формата Protobuf без .proto-схемы, поиск по подстроке через filter_query).
+
+    Разбор источника данных pulse.mirea.ru: выявлено, что страница [https://pulse.mirea.ru/services/merged-disciplines](https://pulse.mirea.ru/services/merged-disciplines) работает через grpc-web (rtu_tc.student.api.StudentService/GetStudentTermPlansWithDisciplines и GetAttendancesAndLRSByDisciplinesIds), использует куку Pulse.Auth.Cookie и защиту ddos-guard (__ddg*), а ответы приходят в бинарном/base64-виде
+    .   
+    изображение.pngЕщё 2
+
+Что осталось сделать
+
+    Зафиксировать точные поля в ответах gRPC-web: сопоставить строки и числа из GetStudentTermPlansWithDisciplines и GetAttendancesAndLRSByDisciplinesIds с реальными значениями по одному-двум предметам с экрана (какой процент СДО и сколько баллов отображается в интерфейсе).
+
+    Собрать итоговый парсер в main.py: на основе найденных полей превратить сырой разбор Protobuf в готовый список дисциплин (name, control_type, sdo_percent, current_points) для дашборда.
+
+    Настроить передачу авторизации: определиться, как передавать сессию Pulse.Auth.Cookie (вручную/через форму на сайте в бэкенд или напрямую из браузерного контекста/расширения, чтобы не обходить защиту браузера и ddos-guard вручную при каждом запросе)
+    .   
+    изображение (1).pngЕщё 1
+
+    Задеплоить и связать фронт с бэком: выложить main.py + requirements.txt на хостинг (например, Render.com), подставить его URL в API_BASE_URL внутри index.html и опубликовать index.html через GitHub Pages.
+
+Предложения по дальнейшему развитию (внедрю после «ОК»)
+
+    Сделать готовый скрипт для консоли браузера или расширения, который забирает данные из открытой вкладки pulse.mirea.ru с уже активной сессией и сразу отдает их в дашборд без ручного копирования кук.
+
+    Добавить в index.html ручное редактирование процентов СДО и баллов прямо на карточках предметов для быстрой прикидки допуска и автомата.
+
+вот давай первое как что делать
+
+Чтобы выполнить пункт 1 («Зафиксировать точные поля в ответах gRPC-web»), нужно сопоставить то, что нарисовано на экране pulse.mirea.ru/services/merged-disciplines, с тем, что лежит внутри decoded-ответа GetAttendancesAndLRSByDisciplinesIds (и при необходимости GetStudentTermPlansWithDisciplines).
+Пошаговый алгоритм
+
+    Выбери 1–2 конкретных предмета на странице pulse.mirea.ru/services/merged-disciplines:
+
+        Запиши точное название предмета (или кусок названия).
+
+        Запиши, какой процент СДО по нему написан на экране (например, 80% или 62.5%).
+
+        Запиши, сколько баллов / посещаемости / ЛРС по нему отображается на экране.
+
+    Найди этот предмет в GetStudentTermPlansWithDisciplines (если в GetAttendancesAndLRSByDisciplinesIds идет только UUID):
+
+        Запусти бэкенд и отправь POST /api/pulse/decode-b64 с raw_b64 от GetStudentTermPlansWithDisciplines и "filter_query": "часть_названия_предмета".
+
+        Выпиши из найденного узла UUID (строку вида xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx), который относится к этому предмету.
+
+    Найди этот же предмет или его UUID в GetAttendancesAndLRSByDisciplinesIds:
+
+        Отправь POST /api/pulse/decode-b64 с raw_b64 от GetAttendancesAndLRSByDisciplinesIds и "filter_query": "UUID_или_название".
+
+        Посмотри в matched_nodes списки strings и numbers в этом узле и в соседних/вложенных узлах (nested).
+
+    Сверь числа с реальными значениями с экрана:
+
+        Найди в numbers число, совпадающее с процентом СДО с экрана (или деленное/умноженное на 100, например 0.75 вместо 75 или 75.0 / 75).
+
+        Найди число, совпадающее с баллами/показателем рядом с предметом.
+
+        Зафиксируй, на какой позиции в numbers (или в каком field / вложенном узле) лежат процент СДО и баллы — по этим позициям и строится постоянный парсер.
+
+Что скинуть сюда, чтобы я сам сделал разбор за тебя
+
+Если хочешь, чтобы я сразу нашел нужные поля в твоем последнем base64-ответе (GetAttendancesAndLRSByDisciplinesIds), напиши в одном сообщении:
+
+    название любого предмета из этого списка;
+
+    какой процент СДО и сколько баллов/цифр по нему видно на экране pulse.mirea.ru.
+
+как именно
+
+Открой в браузере страницу [https://pulse.mirea.ru/services/merged-disciplines](https://pulse.mirea.ru/services/merged-disciplines) и посмотри на любую карточку или строку предмета на экране:
+
+    Название предмета: прочитай заголовок дисциплины на экране и выпиши целиком или кусок из 1–2 слов (например, Стандарты информационной безопасности или Физика).
+
+    Процент СДО: найди на этом же предмете строку/шкалу, связанную с СДО, заданиями или текущим контролем — там будет число со знаком % (например, 75% или 82.5%).
+
+    Баллы / посещаемость / ЛРС: посмотри на этом же предмете остальные числа рядом — баллы (часто шкала до 60 или 100), посещаемость или показатели ЛРС/мероприятий.
+
+Если нужно еще быстрее: просто сделай скриншот одного предмета на странице merged-disciplines со всеми цифрами вокруг него и скинь сюда — я сам посмотрю, что где написано.
+
+Этот скриншот («Иностранный язык» в Pulse МИРЭА) расставляет все точки над i
+!   
+изображение.png
+
+Вот как сопоставляются данные с экрана с тем, что пришло в base64-ответе GetAttendancesAndLRSByDisciplinesIds:
+
+    Дисциплина: Иностранный язык (форма контроля: ЗАЧ / Зачет, 1 семестр)
+    .
+
+    Текущие баллы БРС: 20.3 из 120 (складываются из 4.3 за Текущий контроль и 16 за Посещения)
+    .
+
+        В присланном base64-ответе в блоке дисциплины Иностранный язык лежат числа с плавающей точкой (double): 4.3 (0x3333333333331140) и 16.0 (0x0000000000003040)
+        !
+
+        В сумме 4.3+16.0=20.3
+        4.3+16.0=20.3 (ровно то, что на экране: «До "Зачтено" нужно ещё 19.7» до порога 40 баллов для автомата)
+        !
+
+    Посещения и СДО (LRS):
+
+        На экране блок Посещения: 12 из 15 (12/15=80%
+        12/15=80%)
+        .
+
+        Рядом справа вверху есть кнопка «Курс в СДО», а сам процент выполнения заданий в СДО подгружается либо отдельным запросом при открытии дисциплины/СДО (в GetAttendancesAndLRSByDisciplinesIds в данном ответе пришли только посещения 12 / 15 и баллы БРС 4.3 и 16.0), либо из курса СДО (online-edu.mirea.ru)
+        .
+    изображение.png
+
+Как сделать, чтобы всё работало автоматически без сложных серверов и обхода DDoS-Guard
+
+Поскольку pulse.mirea.ru защищен DDoS-Guard (__ddg*) и привязан к браузерной сессии Pulse.Auth.Cookie, попытки логиниться с внешнего сервера (Render) будут постоянно упираться в капчу/блокировку DDoS-Guard
+.   
+изображение (1).pngЕщё 1
+
+Самый надежный и быстрый способ, чтобы сервис работал у тебя (и у любого одногруппника) в 1 клик:
+
+    Оставить красивый дашборд (index.html) на GitHub Pages.
+
+    Встроить в дашборд 2 способа загрузки данных:
+
+        Способ 1 (Букмарклет / Скрипт для консоли в 1 клик): ты открываешь pulse.mirea.ru, нажимаешь на закладку в браузере (или вставляешь 1 строчку в консоль) -> скрипт прямо от имени твоей текущей сессии браузера дергает GetStudentTermPlansWithDisciplines и GetAttendancesAndLRSByDisciplinesIds, сам декодирует Protobuf-ответ (по тем точным полям, которые мы только что нашли: 4.3 + 16.0 = 20.3, 12/15 и т.д.) и открывает твой дашборд на GitHub Pages уже со всеми твоими реальными предметами!
+
+        Способ 2 (Ручной ввод / коррекция процента СДО): так как в pulse.mirea.ru процент выполнения тестов в СДО иногда не отдается в GetAttendancesAndLRSByDisciplinesIds (а лежит внутри самого СДО online-edu.mirea.ru), в карточке каждого предмета можно вписать свой % СДО (он сохранится в localStorage браузера), а баллы БРС (20.3 из 40 для автомата) подтянутся автоматически.
+
+Следующий шаг: посмотрим, откуда берется процент СДО
+
+Чтобы понять, подтягивает ли pulse.mirea.ru процент СДО сам (или он виден в разделе «Текущий контроль» внизу карточки / в другом запросе):
+
+    На той же странице («Иностранный язык») прокрути немного вниз или нажми на блок «Текущий контроль 4.3 из 40» (или посмотри во вкладке Network -> XHR, какие запросы летят при входе в дисциплину)
+    .   
+    изображение.png
+
+    Напиши, где именно у вас отображается тот самый процент выполнения заданий в СДО (≥ 75%) — внутри страницы дисциплины в Pulse (под блоком «Текущий контроль») или в самом СДО (online-edu.mirea.ru). После этого я сразу соберу финальный код сайта для GitHub Pages и скрипт-загрузчик в 1 клик.
+
+На этом скриншоте при входе в конкретную дисциплину появились два очень важных grpc-web запроса, которых не было в общем списке ранее:
+
+    GetCurrentControlAssignmentsWithLRSScores — напрямую связан с заданиями текущего контроля и оценками/результатами LRS (данные из СДО / Moodle)
+    .
+
+    GetAvailableMoodleCoursesForLesson — показывает привязанные курсы в Moodle (СДО)
+    .
+
+    GetDisciplineById и GetStudentAttendancesOfDisciplineInVisitingLog — детали самой дисциплины и журнал посещаемости
+    .
+    изображение.png
+
+Что стоит посмотреть дальше
+
+Открой в DevTools запрос GetCurrentControlAssignmentsWithLRSScores (и при необходимости GetAvailableMoodleCoursesForLesson) и посмотри вкладку Ответ (Response)
+:   
+изображение.png
+
+    Если размер ответа небольшой (на скриншоте у него 28 б, но по другой дисциплине или после загрузки данных может быть больше), скинь сюда его base64/содержимое или скажи, какие числа/проценты по этому предмету отображаются на экране.
+
+    По ним мы сразу зафиксируем, откуда именно берется процент выполнения заданий в СДО (≥75%
+    ≥75%) и баллы (≥40
+    ≥40 для автомата), чтобы собрать финальный автосбор данных в дашборд.
+
+GetCurrentControlAssignmentsWithLRSScores -AAAAAAIaAIAAAAAQZ3JwYy1zdGF0dXM6IDANCg==
+
+GetAvailableMoodleCoursesForLesson - AAAAALQKJDAxYTEzYjIzLWNjYmEtNzU2Mi1iNDFmLTdjNzJlMDIzOGFkMRKLAQoFMTkyNTESTNCY0L3QvtGB0YLRgNCw0L3QvdGL0Lkg0Y/Qt9GL0Lpf0JfQsNGH0LXRgl/QkdCg0KEgKNGH0LDRgdGC0YwgMS8zKSBbSS4yNi0yN10aNGh0dHBzOi8vb25saW5lLWVkdS5taXJlYS5ydS9jb3Vyc2Uvdmlldy5waHA/aWQ9MTkyNTGAAAAAEGdycGMtc3RhdHVzOiAwDQo=
+
+Оба ответа расшифрованы — вот что в них лежит:
+
+    GetCurrentControlAssignmentsWithLRSScores (AAAAAAIaAIAAAAAQZ3JwYy1zdGF0dXM6IDANCg==)
+
+        Содержит только пустой protobuf-фрейм (length: 2, байты 0x0a 0x00) и трейлер grpc-status: 0. То есть по этой дисциплине (либо в текущем ответе) заданий текущего контроля с оценками LRS в этом методе не вернулось.
+
+    GetAvailableMoodleCoursesForLesson
+
+        Содержит ID курса Moodle: 19251
+
+        Название курса: Иностранный язык_Зачет_БРС (часть 1/3) [И.26-27]
+
+        Прямую ссылку на курс в СДО: [https://online-edu.mirea.ru/course/view.php?id=19251](https://online-edu.mirea.ru/course/view.php?id=19251)
+
+Что это значит для нашей задачи с процентом СДО (≥75%
+≥75%)
+
+В pulse.mirea.ru сам процент выполнения заданий в СДО по курсу хранится уже на стороне Moodle (online-edu.mirea.ru/course/view.php?id=...), а pulse.mirea.ru отдает привязку к курсу (id=19251) и данные БРС (4.3 за текущий контроль + 16.0 за посещения = 20.3 балла; 12 / 15 посещений).
+
+Поэтому самый рабочий и надежный путь такой:
+
+    Баллы БРС и статус автомата (≥40
+    ≥40 баллов): берем автоматически из данных pulse.mirea.ru.
+
+    Процент СДО (≥75%
+    ≥75% для допуска к зачету/экзамену): в интерфейсе index.html для каждой дисциплины делаем удобное поле ввода % СДО (с сохранением в localStorage, чтобы не вбивать заново) + быструю ссылку на курс в СДО ([https://online-edu.mirea.ru/course/view.php?id=](https://online-edu.mirea.ru/course/view.php?id=)...), если она есть. Как только вводишь (или меняешь) % СДО, карточка сразу пересчитывает допуск (≥75%
+    ≥75%) и автомат (≥75%
+    ≥75% и ≥40
+    ≥40 баллов).
+
+Список правок
+
+    В index.html добавлено редактирование процента СДО прямо на каждой карточке дисциплины с сохранением в localStorage и мгновенным пересчетом статуса допуска (≥75%
+    ≥75%) и автомата (≥75%
+    ≥75% и ≥40
+    ≥40 баллов).
+
+    Добавлена поддержка ссылки на курс СДО (moodle_url), например для курса с id=19251 по иностранному языку.
+
+Полный код index.html
+HTML
+
 <!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -764,3 +2131,830 @@
 
 </body>
 </html>
+
+Предложения по дальнейшему развитию (внедрю после «ОК»)
+
+    Добавить в index.html импорт/экспорт JSON-списка дисциплин, чтобы можно было переносить набор предметов между устройствами или загружать выгрузку напрямую в браузере.
+
+    Сделать скрипт для консоли браузера на странице pulse.mirea.ru, который забирает список дисциплин и ссылки на курсы Moodle ([https://online-edu.mirea.ru/course/view.php?id=](https://online-edu.mirea.ru/course/view.php?id=)...) и сразу открывает дашборд с заполненными предметами.
+
+что дальше
+
+Дальше — подключить реальные данные к index.html и выложить сайт на GitHub Pages, чтобы не зависеть от демо-режима.
+Пошаговый план действий
+
+    Загрузи текущий index.html на GitHub Pages:
+
+        Создай репозиторий (например, mirea-brs-tracker), положи туда index.html и включи GitHub Pages в Settings -> Pages (ветка main, корень /).
+
+        В результате получишь рабочую ссылку вида https://<твой-логин>.github.io/mirea-brs-tracker/.
+
+    Проверь работу карточек и порога 75% / автомата:
+
+        Открой страницу, нажми «Запустить Демо-режим (без сервера)».
+
+        Попробуй поменять % СДО прямо в поле ввода карточки (например, поставить 75.0 или 74.5) и убедись, что сразу обновляются бейджи (ДОПУЩЕН / НЕ ДОПУЩЕН и АВТОМАТ / БЕЗ АВТОМАТА), прогресс-бары и текст об остатке до порога, а значение сохраняется после перезагрузки страницы.
+
+    Подключи реальные данные из pulse.mirea.ru:
+
+        Поскольку pulse.mirea.ru работает через grpc-web и защищен куками сессии/DDoS-Guard
+        , самым удобным следующим шагом будет сделать скрипт-загрузчик в браузере (для консоли/закладки) или импорт JSON/данных в index.html, чтобы забирать реальные баллы и курсы СДО из активной сессии без борьбы с капчей и CORS.   
+        изображение (1).pngЕщё 1
+
+Что делаем прямо сейчас: запускаешь index.html на GitHub Pages / локально и проверяешь логику карточек, или сразу собираем скрипт для выгрузки реальных предметов из pulse.mirea.ru?
+
+дай файлы все
+
+Все актуальные файлы проекта готовы:
+
+index.html (фронтенд дашборда для GitHub Pages)
+Значок HTML-файла
+index
+ HTML 
+
+main.py (бэкенд FastAPI с декодером gRPC-web / Protobuf)
+Значок PY-файла
+main
+ PY 
+
+requirements.txt (зависимости Python для деплоя)
+Значок TXT-файла
+requirements
+
+fastapi
+uvicorn
+httpx
+beautifulsoup4
+pydantic
+
+
+Gemini — это ИИ. Он может ошибаться, в том числе давать неверную информацию о людях. Ваша конфиденциальность в GeminiОткроется в новом окне
+Выполняю анализ
+
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>МИРЭА // СДО и БРС Трекер</title>
+    <style>
+        :root {
+            --bg-primary: #000000;
+            --bg-card: #0b0b0b;
+            --bg-elevated: #141414;
+            --border-color: #222222;
+            --text-main: #f5f5f5;
+            --text-muted: #888888;
+            --accent-green: #00e676;
+            --accent-green-bg: rgba(0, 230, 118, 0.1);
+            --accent-red: #ff3b30;
+            --accent-red-bg: rgba(255, 59, 48, 0.1);
+            --accent-amber: #ffab00;
+            --accent-amber-bg: rgba(255, 171, 0, 0.1);
+            --accent-white: #ffffff;
+            --font-mono: 'JetBrains Mono', 'Fira Code', monospace;
+            --font-sans: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            background-color: var(--bg-primary);
+            color: var(--text-main);
+            font-family: var(--font-sans);
+            line-height: 1.5;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 24px 16px;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 980px;
+        }
+
+        header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding-bottom: 24px;
+            border-bottom: 1px solid var(--border-color);
+            margin-bottom: 32px;
+        }
+
+        .logo {
+            font-family: var(--font-mono);
+            font-size: 1.1rem;
+            font-weight: 700;
+            letter-spacing: -0.5px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .logo-dot {
+            width: 8px;
+            height: 8px;
+            background-color: var(--accent-white);
+            border-radius: 50%;
+            display: inline-block;
+        }
+
+        .logout-btn {
+            background: transparent;
+            border: 1px solid var(--border-color);
+            color: var(--text-muted);
+            padding: 6px 14px;
+            border-radius: 6px;
+            font-size: 0.85rem;
+            cursor: pointer;
+            transition: all 0.2s;
+            display: none;
+        }
+
+        .logout-btn:hover {
+            border-color: var(--text-main);
+            color: var(--text-main);
+        }
+
+        .auth-wrapper {
+            max-width: 440px;
+            margin: 40px auto;
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 32px;
+        }
+
+        .auth-title {
+            font-size: 1.4rem;
+            font-weight: 600;
+            margin-bottom: 8px;
+        }
+
+        .auth-subtitle {
+            color: var(--text-muted);
+            font-size: 0.9rem;
+            margin-bottom: 24px;
+        }
+
+        .form-group {
+            margin-bottom: 16px;
+        }
+
+        label {
+            display: block;
+            font-size: 0.8rem;
+            color: var(--text-muted);
+            margin-bottom: 6px;
+            font-family: var(--font-mono);
+        }
+
+        input {
+            width: 100%;
+            background: var(--bg-elevated);
+            border: 1px solid var(--border-color);
+            color: var(--text-main);
+            padding: 12px 14px;
+            border-radius: 8px;
+            font-size: 0.95rem;
+            outline: none;
+            transition: border-color 0.2s;
+        }
+
+        input:focus {
+            border-color: var(--accent-white);
+        }
+
+        .btn {
+            width: 100%;
+            padding: 12px;
+            border-radius: 8px;
+            font-size: 0.95rem;
+            font-weight: 600;
+            cursor: pointer;
+            border: none;
+            transition: opacity 0.2s, transform 0.1s;
+        }
+
+        .btn:active {
+            transform: scale(0.99);
+        }
+
+        .btn-primary {
+            background: var(--accent-white);
+            color: var(--bg-primary);
+            margin-top: 8px;
+        }
+
+        .btn-primary:hover {
+            opacity: 0.9;
+        }
+
+        .btn-secondary {
+            background: transparent;
+            border: 1px solid var(--border-color);
+            color: var(--text-muted);
+            margin-top: 12px;
+            font-size: 0.85rem;
+        }
+
+        .btn-secondary:hover {
+            color: var(--text-main);
+            border-color: #444;
+        }
+
+        .error-msg {
+            color: var(--accent-red);
+            font-size: 0.85rem;
+            margin-top: 12px;
+            display: none;
+            text-align: center;
+        }
+
+        .dashboard {
+            display: none;
+        }
+
+        .student-meta {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 20px 24px;
+            margin-bottom: 24px;
+            gap: 16px;
+        }
+
+        .student-info h2 {
+            font-size: 1.2rem;
+            font-weight: 600;
+        }
+
+        .student-info p {
+            color: var(--text-muted);
+            font-size: 0.85rem;
+            font-family: var(--font-mono);
+        }
+
+        .summary-stats {
+            display: flex;
+            gap: 28px;
+        }
+
+        .stat-box {
+            text-align: right;
+        }
+
+        .stat-value {
+            font-family: var(--font-mono);
+            font-size: 1.3rem;
+            font-weight: 700;
+        }
+
+        .stat-label {
+            font-size: 0.75rem;
+            color: var(--text-muted);
+            text-transform: uppercase;
+        }
+
+        .subjects-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(450px, 1fr));
+            gap: 16px;
+        }
+
+        @media (max-width: 520px) {
+            .subjects-grid {
+                grid-template-columns: 1fr;
+            }
+            .stat-box {
+                text-align: left;
+            }
+        }
+
+        .subject-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            gap: 16px;
+            transition: border-color 0.2s;
+        }
+
+        .subject-card:hover {
+            border-color: #333;
+        }
+
+        .card-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            gap: 10px;
+        }
+
+        .subject-title {
+            font-size: 1rem;
+            font-weight: 600;
+            line-height: 1.35;
+        }
+
+        .subject-meta-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 10px;
+            margin-top: 6px;
+        }
+
+        .subject-type {
+            font-family: var(--font-mono);
+            font-size: 0.75rem;
+            color: var(--text-muted);
+        }
+
+        .moodle-link {
+            font-family: var(--font-mono);
+            font-size: 0.75rem;
+            color: #d4d4d4;
+            text-decoration: none;
+            border-bottom: 1px dashed #555;
+        }
+
+        .moodle-link:hover {
+            color: #ffffff;
+            border-bottom-color: #ffffff;
+        }
+
+        .badges-group {
+            display: flex;
+            flex-direction: column;
+            align-items: flex-end;
+            gap: 6px;
+            flex-shrink: 0;
+        }
+
+        .status-badge {
+            font-family: var(--font-mono);
+            font-size: 0.72rem;
+            font-weight: 700;
+            padding: 4px 10px;
+            border-radius: 6px;
+            white-space: nowrap;
+            letter-spacing: 0.4px;
+        }
+
+        .status-admitted {
+            color: var(--accent-green);
+            background: var(--accent-green-bg);
+            border: 1px solid rgba(0, 230, 118, 0.35);
+        }
+
+        .status-denied {
+            color: var(--accent-red);
+            background: var(--accent-red-bg);
+            border: 1px solid rgba(255, 59, 48, 0.35);
+        }
+
+        .status-auto-yes {
+            color: var(--accent-green);
+            background: var(--accent-green-bg);
+            border: 1px solid rgba(0, 230, 118, 0.35);
+        }
+
+        .status-auto-no {
+            color: var(--accent-amber);
+            background: var(--accent-amber-bg);
+            border: 1px solid rgba(255, 171, 0, 0.3);
+        }
+
+        .metrics-block {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .metric-row {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .metric-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+            font-family: var(--font-mono);
+            font-size: 0.82rem;
+        }
+
+        .sdo-input-wrap {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+        }
+
+        .sdo-input {
+            width: 68px;
+            padding: 3px 6px;
+            font-size: 0.82rem;
+            font-family: var(--font-mono);
+            text-align: right;
+            border-radius: 5px;
+        }
+
+        .progress-bar-bg {
+            width: 100%;
+            height: 8px;
+            background: var(--bg-elevated);
+            border-radius: 4px;
+            overflow: hidden;
+            position: relative;
+        }
+
+        .threshold-marker {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            width: 2px;
+            background: #ffffff;
+            z-index: 2;
+            opacity: 0.65;
+        }
+
+        .progress-bar-fill {
+            height: 100%;
+            border-radius: 4px;
+            transition: width 0.35s ease;
+        }
+
+        .fill-green {
+            background: var(--accent-green);
+        }
+
+        .fill-red {
+            background: var(--accent-red);
+        }
+
+        .fill-amber {
+            background: var(--accent-amber);
+        }
+
+        .card-footer {
+            padding-top: 12px;
+            border-top: 1px solid var(--border-color);
+            font-size: 0.83rem;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .footer-line {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .remaining-text {
+            color: var(--text-muted);
+        }
+
+        .remaining-highlight {
+            font-family: var(--font-mono);
+            font-weight: 600;
+            text-align: right;
+        }
+
+        .loader {
+            display: none;
+            text-align: center;
+            padding: 40px;
+            font-family: var(--font-mono);
+            color: var(--text-muted);
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <header>
+        <div class="logo">
+            <span class="logo-dot"></span>
+            <span>МИРЭА // СДО И БРС КОНТРОЛЬ</span>
+        </div>
+        <button id="logoutBtn" class="logout-btn" onclick="logout()">Сбросить вид</button>
+    </header>
+
+    <div id="authScreen" class="auth-wrapper">
+        <h1 class="auth-title">Вход в ЛК МИРЭА</h1>
+        <p class="auth-subtitle">Проверка допуска по СДО (от 75%) и условий автомата (СДО от 75% и баллы от 40).</p>
+        
+        <form id="loginForm" onsubmit="handleLogin(event)">
+            <div class="form-group">
+                <label for="loginInput">ЛОГИН (ПОЧТА @EDU.MIREA.RU)</label>
+                <input type="text" id="loginInput" placeholder="ivanov.i.i@edu.mirea.ru" required>
+            </div>
+            <div class="form-group">
+                <label for="passwordInput">ПАРОЛЬ</label>
+                <input type="password" id="passwordInput" placeholder="••••••••••••" required>
+            </div>
+            <button type="submit" class="btn btn-primary" id="submitBtn">Проверить допуск и автомат</button>
+        </form>
+
+        <button type="button" class="btn btn-secondary" onclick="loadDemoData()">Запустить Демо-режим (без сервера)</button>
+        <div id="errorMsg" class="error-msg"></div>
+    </div>
+
+    <div id="loader" class="loader">
+        Синхронизация с pulse.mirea.ru и СДО...
+    </div>
+
+    <div id="dashboardScreen" class="dashboard">
+        <div class="student-meta">
+            <div class="student-info">
+                <h2 id="studentName">Студент РТУ МИРЭА</h2>
+                <p id="studentGroup">Группа: БББО-13-26 • Семестр</p>
+            </div>
+            <div class="summary-stats">
+                <div class="stat-box">
+                    <div class="stat-value" id="admittedCount" style="color: var(--accent-green);">0/0</div>
+                    <div class="stat-label">Допуск (СДО ≥ 75%)</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-value" id="autoCount" style="color: var(--accent-white);">0/0</div>
+                    <div class="stat-label">Автомат (≥75% и ≥40 б.)</div>
+                </div>
+            </div>
+        </div>
+
+        <div id="subjectsGrid" class="subjects-grid"></div>
+    </div>
+</div>
+
+<script>
+    const API_BASE_URL = "https://your-mirea-brs-api.onrender.com";
+    const STORAGE_SDO_KEY = "mirea_sdo_overrides_v1";
+    let currentDashboardData = null;
+
+    function getSdoOverrides() {
+        try {
+            return JSON.parse(localStorage.getItem(STORAGE_SDO_KEY) || "{}");
+        } catch (e) {
+            return {};
+        }
+    }
+
+    function saveSdoOverride(subjectKey, value) {
+        const map = getSdoOverrides();
+        map[subjectKey] = value;
+        localStorage.setItem(STORAGE_SDO_KEY, JSON.stringify(map));
+    }
+
+    async function handleLogin(e) {
+        e.preventDefault();
+        const login = document.getElementById('loginInput').value.trim();
+        const password = document.getElementById('passwordInput').value;
+        const errorMsg = document.getElementById('errorMsg');
+        
+        errorMsg.style.display = 'none';
+        document.getElementById('authScreen').style.display = 'none';
+        document.getElementById('loader').style.display = 'block';
+
+        try {
+            const response = await fetch(`${API_BASE_URL}/api/brs`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ login, password })
+            });
+
+            const data = await response.json();
+
+            if (!response.ok) {
+                throw new Error(data.detail || 'Ошибка авторизации в ЛК МИРЭА');
+            }
+
+            renderDashboard(data);
+        } catch (err) {
+            document.getElementById('loader').style.display = 'none';
+            document.getElementById('authScreen').style.display = 'block';
+            errorMsg.textContent = err.message;
+            errorMsg.style.display = 'block';
+        }
+    }
+
+    function loadDemoData() {
+        const mockData = {
+            student_name: "Зайцев Вячеслав",
+            group: "БББО-13-26",
+            semester: "Семестр 1",
+            subjects: [
+                {
+                    name: "Иностранный язык",
+                    control_type: "Зачет",
+                    sdo_percent: 80.0,
+                    current_points: 20.3,
+                    moodle_url: "https://online-edu.mirea.ru/course/view.php?id=19251"
+                },
+                {
+                    name: "Стандарты информационной безопасности",
+                    control_type: "Экзамен",
+                    sdo_percent: 88.0,
+                    current_points: 46.5
+                },
+                {
+                    name: "Физика",
+                    control_type: "Экзамен",
+                    sdo_percent: 62.5,
+                    current_points: 42.0
+                },
+                {
+                    name: "Основы кибергигиены",
+                    control_type: "Зачет",
+                    sdo_percent: 75.0,
+                    current_points: 40.0
+                },
+                {
+                    name: "История России",
+                    control_type: "Зачет с оценкой",
+                    sdo_percent: 50.0,
+                    current_points: 21.0
+                }
+            ]
+        };
+        renderDashboard(mockData);
+    }
+
+    function onSdoChange(subjectKey, rawVal) {
+        const parsed = parseFloat(String(rawVal).replace(",", "."));
+        if (Number.isNaN(parsed)) return;
+        const clamped = Math.min(100, Math.max(0, parsed));
+        saveSdoOverride(subjectKey, clamped);
+        if (currentDashboardData) {
+            renderDashboard(currentDashboardData);
+        }
+    }
+
+    function renderDashboard(data) {
+        currentDashboardData = data;
+        const overrides = getSdoOverrides();
+
+        document.getElementById('authScreen').style.display = 'none';
+        document.getElementById('loader').style.display = 'none';
+        document.getElementById('dashboardScreen').style.display = 'block';
+        document.getElementById('logoutBtn').style.display = 'block';
+
+        document.getElementById('studentName').textContent = data.student_name;
+        document.getElementById('studentGroup').textContent = `Группа: ${data.group} • ${data.semester}`;
+
+        const grid = document.getElementById('subjectsGrid');
+        grid.innerHTML = '';
+
+        let admittedTotal = 0;
+        let autoTotal = 0;
+
+        data.subjects.forEach((subj, index) => {
+            const subjectKey = `${subj.name}__${subj.control_type}__${index}`;
+            const baseSdo = Number(subj.sdo_percent) || 0;
+            const sdo = Object.prototype.hasOwnProperty.call(overrides, subjectKey)
+                ? Number(overrides[subjectKey])
+                : baseSdo;
+            const points = Number(subj.current_points) || 0;
+
+            const isAdmitted = sdo >= 75.0;
+            const hasEnoughPoints = points >= 40.0;
+            const isAuto = isAdmitted && hasEnoughPoints;
+
+            if (isAdmitted) admittedTotal++;
+            if (isAuto) autoTotal++;
+
+            const controlLabel = (subj.control_type || "Контроль").toUpperCase();
+            const admitBadgeText = isAdmitted
+                ? `ДОПУЩЕН (${controlLabel})`
+                : `НЕ ДОПУЩЕН (${controlLabel})`;
+            const admitBadgeClass = isAdmitted ? 'status-admitted' : 'status-denied';
+
+            const autoBadgeText = isAuto
+                ? `АВТОМАТ`
+                : `БЕЗ АВТОМАТА`;
+            const autoBadgeClass = isAuto ? 'status-auto-yes' : 'status-auto-no';
+
+            const sdoBarWidth = Math.min(100, Math.max(0, sdo));
+            const sdoFillClass = isAdmitted ? 'fill-green' : 'fill-red';
+
+            const pointsBarWidth = Math.min(100, Math.max(0, points));
+            const pointsFillClass = hasEnoughPoints ? 'fill-green' : 'fill-amber';
+
+            const needSdo = Math.max(0, 75.0 - sdo);
+            const needPoints = Math.max(0, 40.0 - points);
+
+            let admitDetailHtml = isAdmitted
+                ? `<span class="remaining-text">Допуск (${subj.control_type}):</span><span class="remaining-highlight" style="color: var(--accent-green);">СДО ≥ 75% выполнено</span>`
+                : `<span class="remaining-text">Для допуска к ${subj.control_type.toLowerCase()} нужно СДО:</span><span class="remaining-highlight" style="color: var(--accent-red);">еще ${needSdo.toFixed(1)}%</span>`;
+
+            let autoDetailHtml = "";
+            if (isAuto) {
+                autoDetailHtml = `<span class="remaining-text">Условия автомата:</span><span class="remaining-highlight" style="color: var(--accent-green);">СДО ≥ 75% и баллы ≥ 40</span>`;
+            } else if (isAdmitted && !hasEnoughPoints) {
+                autoDetailHtml = `<span class="remaining-text">До автомата не хватает баллов:</span><span class="remaining-highlight" style="color: var(--accent-amber);">${needPoints.toFixed(1)} б. (нужно 40)</span>`;
+            } else if (!isAdmitted && hasEnoughPoints) {
+                autoDetailHtml = `<span class="remaining-text">Баллы ≥ 40 есть, но для автомата нужно СДО:</span><span class="remaining-highlight" style="color: var(--accent-red);">еще ${needSdo.toFixed(1)}%</span>`;
+            } else {
+                autoDetailHtml = `<span class="remaining-text">Для автомата нужно:</span><span class="remaining-highlight" style="color: var(--accent-red);">+${needSdo.toFixed(1)}% СДО и +${needPoints.toFixed(1)} б.</span>`;
+            }
+
+            const moodleHtml = subj.moodle_url
+                ? `<a class="moodle-link" href="${subj.moodle_url}" target="_blank" rel="noopener noreferrer">Курс в СДО ↗</a>`
+                : "";
+
+            const card = document.createElement('div');
+            card.className = 'subject-card';
+            card.innerHTML = `
+                <div class="card-top">
+                    <div>
+                        <div class="subject-title">${subj.name}</div>
+                        <div class="subject-meta-row">
+                            <span class="subject-type">Форма контроля: ${subj.control_type}</span>
+                            ${moodleHtml}
+                        </div>
+                    </div>
+                    <div class="badges-group">
+                        <div class="status-badge ${admitBadgeClass}">${admitBadgeText}</div>
+                        <div class="status-badge ${autoBadgeClass}">${autoBadgeText}</div>
+                    </div>
+                </div>
+
+                <div class="metrics-block">
+                    <div class="metric-row">
+                        <div class="metric-header">
+                            <span>СДО (порог допуска: 75%)</span>
+                            <span class="sdo-input-wrap">
+                                <input
+                                    class="sdo-input"
+                                    type="number"
+                                    min="0"
+                                    max="100"
+                                    step="0.5"
+                                    value="${sdo.toFixed(1)}"
+                                    onchange="onSdoChange('${subjectKey}', this.value)"
+                                    title="Введите процент выполнения заданий в СДО"
+                                >
+                                <span>%</span>
+                            </span>
+                        </div>
+                        <div class="progress-bar-bg" title="Белая черта — порог 75% в СДО">
+                            <div class="threshold-marker" style="left: 75%;"></div>
+                            <div class="progress-bar-fill ${sdoFillClass}" style="width: ${sdoBarWidth}%"></div>
+                        </div>
+                    </div>
+
+                    <div class="metric-row">
+                        <div class="metric-header">
+                            <span>Баллы (порог автомата: 40)</span>
+                            <span><strong>${points.toFixed(1)} б.</strong></span>
+                        </div>
+                        <div class="progress-bar-bg" title="Белая черта — порог 40 баллов для автомата">
+                            <div class="threshold-marker" style="left: 40%;"></div>
+                            <div class="progress-bar-fill ${pointsFillClass}" style="width: ${pointsBarWidth}%"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="card-footer">
+                    <div class="footer-line">${admitDetailHtml}</div>
+                    <div class="footer-line">${autoDetailHtml}</div>
+                </div>
+            `;
+            grid.appendChild(card);
+        });
+
+        document.getElementById('admittedCount').textContent = `${admittedTotal} / ${data.subjects.length}`;
+        document.getElementById('autoCount').textContent = `${autoTotal} / ${data.subjects.length}`;
+    }
+
+    function logout() {
+        document.getElementById('dashboardScreen').style.display = 'none';
+        document.getElementById('logoutBtn').style.display = 'none';
+        document.getElementById('authScreen').style.display = 'block';
+        document.getElementById('passwordInput').value = '';
+    }
+</script>
+
+</body>
+</html>
+
+index.html
+Показан объект "index.html".
