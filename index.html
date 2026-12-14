@@ -281,3 +281,615 @@
         .subject-card {
             background: var(--bg-card);
             border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            gap: 16px;
+            transition: border-color 0.2s;
+        }
+
+        .subject-card:hover {
+            border-color: #333;
+        }
+
+        .card-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            gap: 10px;
+        }
+
+        .subject-title {
+            font-size: 1rem;
+            font-weight: 600;
+            line-height: 1.35;
+        }
+
+        .subject-meta-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 10px;
+            margin-top: 6px;
+        }
+
+        .subject-type {
+            font-family: var(--font-mono);
+            font-size: 0.75rem;
+            color: var(--text-muted);
+        }
+
+        .moodle-link {
+            font-family: var(--font-mono);
+            font-size: 0.75rem;
+            color: #d4d4d4;
+            text-decoration: none;
+            border-bottom: 1px dashed #555;
+        }
+
+        .moodle-link:hover {
+            color: #ffffff;
+            border-bottom-color: #ffffff;
+        }
+
+        .badges-group {
+            display: flex;
+            flex-direction: column;
+            align-items: flex-end;
+            gap: 6px;
+            flex-shrink: 0;
+        }
+
+        .status-badge {
+            font-family: var(--font-mono);
+            font-size: 0.72rem;
+            font-weight: 700;
+            padding: 4px 10px;
+            border-radius: 6px;
+            white-space: nowrap;
+            letter-spacing: 0.4px;
+        }
+
+        .status-admitted {
+            color: var(--accent-green);
+            background: var(--accent-green-bg);
+            border: 1px solid rgba(0, 230, 118, 0.35);
+        }
+
+        .status-denied {
+            color: var(--accent-red);
+            background: var(--accent-red-bg);
+            border: 1px solid rgba(255, 59, 48, 0.35);
+        }
+
+        .status-auto-yes {
+            color: var(--accent-green);
+            background: var(--accent-green-bg);
+            border: 1px solid rgba(0, 230, 118, 0.35);
+        }
+
+        .status-auto-no {
+            color: var(--accent-amber);
+            background: var(--accent-amber-bg);
+            border: 1px solid rgba(255, 171, 0, 0.3);
+        }
+
+        .metrics-block {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .metric-row {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .metric-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+            font-family: var(--font-mono);
+            font-size: 0.82rem;
+        }
+
+        .sdo-input-wrap {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+        }
+
+        .sdo-input {
+            width: 68px;
+            padding: 3px 6px;
+            font-size: 0.82rem;
+            font-family: var(--font-mono);
+            text-align: right;
+            border-radius: 5px;
+        }
+
+        .progress-bar-bg {
+            width: 100%;
+            height: 8px;
+            background: var(--bg-elevated);
+            border-radius: 4px;
+            overflow: hidden;
+            position: relative;
+        }
+
+        .threshold-marker {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            width: 2px;
+            background: #ffffff;
+            z-index: 2;
+            opacity: 0.65;
+        }
+
+        .progress-bar-fill {
+            height: 100%;
+            border-radius: 4px;
+            transition: width 0.35s ease;
+        }
+
+        .fill-green {
+            background: var(--accent-green);
+        }
+
+        .fill-red {
+            background: var(--accent-red);
+        }
+
+        .fill-amber {
+            background: var(--accent-amber);
+        }
+
+        .card-footer {
+            padding-top: 12px;
+            border-top: 1px solid var(--border-color);
+            font-size: 0.83rem;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .footer-line {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .remaining-text {
+            color: var(--text-muted);
+        }
+
+        .remaining-highlight {
+            font-family: var(--font-mono);
+            font-weight: 600;
+            text-align: right;
+        }
+
+        .loader {
+            display: none;
+            text-align: center;
+            padding: 40px;
+            font-family: var(--font-mono);
+            color: var(--text-muted);
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <header>
+        <div class="logo">
+            <span class="logo-dot"></span>
+            <span>МИРЭА // СДО И БРС КОНТРОЛЬ</span>
+        </div>
+        <div class="header-actions">
+            <button id="toggleJsonHeaderBtn" class="ghost-btn" onclick="toggleJsonBox(true)" style="display: none;">Импорт / Экспорт JSON</button>
+            <button id="logoutBtn" class="ghost-btn" onclick="logout()" style="display: none;">Сбросить вид</button>
+        </div>
+    </header>
+
+    <div id="authScreen" class="auth-wrapper">
+        <h1 class="auth-title">Вход в ЛК МИРЭА</h1>
+        <p class="auth-subtitle">Проверка допуска по СДО (от 75%) и условий автомата (СДО от 75% и баллы от 40).</p>
+        
+        <form id="loginForm" onsubmit="handleLogin(event)">
+            <div class="form-group">
+                <label for="loginInput">ЛОГИН (ПОЧТА @EDU.MIREA.RU)</label>
+                <input type="text" id="loginInput" placeholder="ivanov.i.i@edu.mirea.ru" required>
+            </div>
+            <div class="form-group">
+                <label for="passwordInput">ПАРОЛЬ</label>
+                <input type="password" id="passwordInput" placeholder="••••••••••••" required>
+            </div>
+            <button type="submit" class="btn btn-primary" id="submitBtn">Проверить допуск и автомат</button>
+        </form>
+
+        <button type="button" class="btn btn-secondary" onclick="loadDemoData()">Запустить Демо-режим (без сервера)</button>
+        <button type="button" class="btn btn-secondary" onclick="toggleJsonBox()">Загрузить / сохранить свой список (JSON)</button>
+
+        <div id="jsonBox" class="json-box">
+            <p class="helper-note">Вставь JSON с предметами (<code>student_name</code>, <code>group</code>, <code>semester</code>, <code>subjects</code>) или скопируй текущий список после загрузки демо/данных.</p>
+            <div class="form-group">
+                <label for="jsonInput">JSON ДАННЫХ ДИСЦИПЛИН</label>
+                <textarea id="jsonInput" placeholder='{"student_name":"Студент","group":"БББО-13-26","semester":"Семестр 1","subjects":[{"name":"Иностранный язык","control_type":"Зачет","sdo_percent":80,"current_points":20.3,"moodle_url":"https://online-edu.mirea.ru/course/view.php?id=19251"}]}'></textarea>
+            </div>
+            <button type="button" class="btn btn-primary" onclick="applyJsonInput()">Применить JSON</button>
+            <button type="button" class="btn btn-secondary" onclick="copyCurrentJson()">Скопировать текущий JSON</button>
+        </div>
+
+        <div id="errorMsg" class="error-msg"></div>
+    </div>
+
+    <div id="loader" class="loader">
+        Синхронизация с pulse.mirea.ru и СДО...
+    </div>
+
+    <div id="dashboardScreen" class="dashboard">
+        <div class="student-meta">
+            <div class="student-info">
+                <h2 id="studentName">Студент РТУ МИРЭА</h2>
+                <p id="studentGroup">Группа: БББО-13-26 • Семестр</p>
+            </div>
+            <div class="summary-stats">
+                <div class="stat-box">
+                    <div class="stat-value" id="admittedCount" style="color: var(--accent-green);">0/0</div>
+                    <div class="stat-label">Допуск (СДО ≥ 75%)</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-value" id="autoCount" style="color: var(--accent-white);">0/0</div>
+                    <div class="stat-label">Автомат (≥75% и ≥40 б.)</div>
+                </div>
+            </div>
+        </div>
+
+        <div id="subjectsGrid" class="subjects-grid"></div>
+    </div>
+</div>
+
+<script>
+    const API_BASE_URL = "https://mirea-brs-api.onrender.com";
+    const STORAGE_SDO_KEY = "mirea_sdo_overrides_v1";
+    const STORAGE_DATA_KEY = "mirea_custom_dashboard_data_v1";
+    let currentDashboardData = null;
+
+    function getSdoOverrides() {
+        try {
+            return JSON.parse(localStorage.getItem(STORAGE_SDO_KEY) || "{}");
+        } catch (e) {
+            return {};
+        }
+    }
+
+    function saveSdoOverride(subjectKey, value) {
+        const map = getSdoOverrides();
+        map[subjectKey] = value;
+        localStorage.setItem(STORAGE_SDO_KEY, JSON.stringify(map));
+    }
+
+    function toggleJsonBox(openDashboardModal = false) {
+        const errorMsg = document.getElementById('errorMsg');
+        errorMsg.style.display = 'none';
+
+        if (openDashboardModal && currentDashboardData) {
+            document.getElementById('dashboardScreen').style.display = 'none';
+            document.getElementById('authScreen').style.display = 'block';
+            document.getElementById('jsonBox').style.display = 'block';
+            document.getElementById('jsonInput').value = JSON.stringify(currentDashboardData, null, 2);
+            return;
+        }
+
+        const box = document.getElementById('jsonBox');
+        const nextVisible = box.style.display !== 'block';
+        box.style.display = nextVisible ? 'block' : 'none';
+        if (nextVisible && currentDashboardData && !document.getElementById('jsonInput').value.trim()) {
+            document.getElementById('jsonInput').value = JSON.stringify(currentDashboardData, null, 2);
+        }
+    }
+
+    function applyJsonInput() {
+        const errorMsg = document.getElementById('errorMsg');
+        errorMsg.style.display = 'none';
+        const raw = document.getElementById('jsonInput').value.trim();
+        if (!raw) {
+            errorMsg.textContent = "Вставьте JSON перед применением";
+            errorMsg.style.display = 'block';
+            return;
+        }
+        try {
+            const parsed = JSON.parse(raw);
+            const subjects = Array.isArray(parsed) ? parsed : parsed.subjects;
+            if (!Array.isArray(subjects) || subjects.length === 0) {
+                throw new Error("В JSON должен быть непустой массив subjects");
+            }
+            const normalized = {
+                student_name: parsed.student_name || "Студент РТУ МИРЭА",
+                group: parsed.group || "БББО-13-26",
+                semester: parsed.semester || "Текущий семестр",
+                subjects: subjects.map((s) => ({
+                    name: String(s.name || "Дисциплина"),
+                    control_type: String(s.control_type || "Зачет"),
+                    sdo_percent: Number(s.sdo_percent) || 0,
+                    current_points: Number(s.current_points) || 0,
+                    moodle_url: s.moodle_url ? String(s.moodle_url) : ""
+                }))
+            };
+            localStorage.setItem(STORAGE_DATA_KEY, JSON.stringify(normalized));
+            renderDashboard(normalized);
+        } catch (err) {
+            errorMsg.textContent = "Ошибка JSON: " + err.message;
+            errorMsg.style.display = 'block';
+        }
+    }
+
+    async function copyCurrentJson() {
+        const errorMsg = document.getElementById('errorMsg');
+        const payload = currentDashboardData
+            ? JSON.stringify(currentDashboardData, null, 2)
+            : document.getElementById('jsonInput').value.trim();
+        if (!payload) return;
+        try {
+            await navigator.clipboard.writeText(payload);
+            errorMsg.style.color = "var(--accent-green)";
+            errorMsg.textContent = "JSON скопирован в буфер обмена";
+            errorMsg.style.display = 'block';
+        } catch (e) {
+            document.getElementById('jsonInput').value = payload;
+            document.getElementById('jsonBox').style.display = 'block';
+        }
+    }
+
+    async function handleLogin(e) {
+        e.preventDefault();
+        const login = document.getElementById('loginInput').value.trim();
+        const password = document.getElementById('passwordInput').value;
+        const errorMsg = document.getElementById('errorMsg');
+        errorMsg.style.color = "var(--accent-red)";
+        errorMsg.style.display = 'none';
+        document.getElementById('authScreen').style.display = 'none';
+        document.getElementById('loader').style.display = 'block';
+
+        try {
+            const response = await fetch(`${API_BASE_URL}/api/brs`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ login, password })
+            });
+
+            const data = await response.json();
+
+            if (!response.ok) {
+                throw new Error(data.detail || 'Ошибка авторизации в ЛК МИРЭА');
+            }
+
+            renderDashboard(data);
+        } catch (err) {
+            document.getElementById('loader').style.display = 'none';
+            document.getElementById('authScreen').style.display = 'block';
+            errorMsg.textContent = err.message;
+            errorMsg.style.display = 'block';
+        }
+    }
+
+    function loadDemoData() {
+        const mockData = {
+            student_name: "Зайцев Вячеслав",
+            group: "БББО-13-26",
+            semester: "Семестр 1",
+            subjects: [
+                {
+                    name: "Иностранный язык",
+                    control_type: "Зачет",
+                    sdo_percent: 80.0,
+                    current_points: 20.3,
+                    moodle_url: "https://online-edu.mirea.ru/course/view.php?id=19251"
+                },
+                {
+                    name: "Стандарты информационной безопасности",
+                    control_type: "Экзамен",
+                    sdo_percent: 88.0,
+                    current_points: 46.5
+                },
+                {
+                    name: "Физика",
+                    control_type: "Экзамен",
+                    sdo_percent: 62.5,
+                    current_points: 42.0
+                },
+                {
+                    name: "Основы кибергигиены",
+                    control_type: "Зачет",
+                    sdo_percent: 75.0,
+                    current_points: 40.0
+                },
+                {
+                    name: "История России",
+                    control_type: "Зачет с оценкой",
+                    sdo_percent: 50.0,
+                    current_points: 21.0
+                }
+            ]
+        };
+        renderDashboard(mockData);
+    }
+
+    function onSdoChange(subjectKey, rawVal) {
+        const parsed = parseFloat(String(rawVal).replace(",", "."));
+        if (Number.isNaN(parsed)) return;
+        const clamped = Math.min(100, Math.max(0, parsed));
+        saveSdoOverride(subjectKey, clamped);
+        if (currentDashboardData) {
+            renderDashboard(currentDashboardData);
+        }
+    }
+
+    function renderDashboard(data) {
+        currentDashboardData = data;
+        const overrides = getSdoOverrides();
+
+        document.getElementById('authScreen').style.display = 'none';
+        document.getElementById('loader').style.display = 'none';
+        document.getElementById('dashboardScreen').style.display = 'block';
+        document.getElementById('logoutBtn').style.display = 'inline-block';
+        document.getElementById('toggleJsonHeaderBtn').style.display = 'inline-block';
+
+        document.getElementById('studentName').textContent = data.student_name;
+        document.getElementById('studentGroup').textContent = `Группа: ${data.group} • ${data.semester}`;
+
+        const grid = document.getElementById('subjectsGrid');
+        grid.innerHTML = '';
+
+        let admittedTotal = 0;
+        let autoTotal = 0;
+
+        data.subjects.forEach((subj, index) => {
+            const subjectKey = `${subj.name}__${subj.control_type}__${index}`;
+            const baseSdo = Number(subj.sdo_percent) || 0;
+            const sdo = Object.prototype.hasOwnProperty.call(overrides, subjectKey)
+                ? Number(overrides[subjectKey])
+                : baseSdo;
+            const points = Number(subj.current_points) || 0;
+
+            const isAdmitted = sdo >= 75.0;
+            const hasEnoughPoints = points >= 40.0;
+            const isAuto = isAdmitted && hasEnoughPoints;
+
+            if (isAdmitted) admittedTotal++;
+            if (isAuto) autoTotal++;
+
+            const controlLabel = (subj.control_type || "Контроль").toUpperCase();
+            const admitBadgeText = isAdmitted
+                ? `ДОПУЩЕН (${controlLabel})`
+                : `НЕ ДОПУЩЕН (${controlLabel})`;
+            const admitBadgeClass = isAdmitted ? 'status-admitted' : 'status-denied';
+
+            const autoBadgeText = isAuto
+                ? `АВТОМАТ`
+                : `БЕЗ АВТОМАТА`;
+            const autoBadgeClass = isAuto ? 'status-auto-yes' : 'status-auto-no';
+
+            const sdoBarWidth = Math.min(100, Math.max(0, sdo));
+            const sdoFillClass = isAdmitted ? 'fill-green' : 'fill-red';
+
+            const pointsBarWidth = Math.min(100, Math.max(0, points));
+            const pointsFillClass = hasEnoughPoints ? 'fill-green' : 'fill-amber';
+
+            const needSdo = Math.max(0, 75.0 - sdo);
+            const needPoints = Math.max(0, 40.0 - points);
+
+            let admitDetailHtml = isAdmitted
+                ? `<span class="remaining-text">Допуск (${subj.control_type}):</span><span class="remaining-highlight" style="color: var(--accent-green);">СДО ≥ 75% выполнено</span>`
+                : `<span class="remaining-text">Для допуска к ${subj.control_type.toLowerCase()} нужно СДО:</span><span class="remaining-highlight" style="color: var(--accent-red);">еще ${needSdo.toFixed(1)}%</span>`;
+
+            let autoDetailHtml = "";
+            if (isAuto) {
+                autoDetailHtml = `<span class="remaining-text">Условия автомата:</span><span class="remaining-highlight" style="color: var(--accent-green);">СДО ≥ 75% и баллы ≥ 40</span>`;
+            } else if (isAdmitted && !hasEnoughPoints) {
+                autoDetailHtml = `<span class="remaining-text">До автомата не хватает баллов:</span><span class="remaining-highlight" style="color: var(--accent-amber);">${needPoints.toFixed(1)} б. (нужно 40)</span>`;
+            } else if (!isAdmitted && hasEnoughPoints) {
+                autoDetailHtml = `<span class="remaining-text">Баллы ≥ 40 есть, но для автомата нужно СДО:</span><span class="remaining-highlight" style="color: var(--accent-red);">еще ${needSdo.toFixed(1)}%</span>`;
+            } else {
+                autoDetailHtml = `<span class="remaining-text">Для автомата нужно:</span><span class="remaining-highlight" style="color: var(--accent-red);">+${needSdo.toFixed(1)}% СДО и +${needPoints.toFixed(1)} б.</span>`;
+            }
+
+            const moodleHtml = subj.moodle_url
+                ? `<a class="moodle-link" href="${subj.moodle_url}" target="_blank" rel="noopener noreferrer">Курс в СДО ↗</a>`
+                : "";
+
+            const card = document.createElement('div');
+            card.className = 'subject-card';
+            card.innerHTML = `
+                <div class="card-top">
+                    <div>
+                        <div class="subject-title">${subj.name}</div>
+                        <div class="subject-meta-row">
+                            <span class="subject-type">Форма контроля: ${subj.control_type}</span>
+                            ${moodleHtml}
+                        </div>
+                    </div>
+                    <div class="badges-group">
+                        <div class="status-badge ${admitBadgeClass}">${admitBadgeText}</div>
+                        <div class="status-badge ${autoBadgeClass}">${autoBadgeText}</div>
+                    </div>
+                </div>
+
+                <div class="metrics-block">
+                    <div class="metric-row">
+                        <div class="metric-header">
+                            <span>СДО (порог допуска: 75%)</span>
+                            <span class="sdo-input-wrap">
+                                <input
+                                    class="sdo-input"
+                                    type="number"
+                                    min="0"
+                                    max="100"
+                                    step="0.5"
+                                    value="${sdo.toFixed(1)}"
+                                    onchange="onSdoChange('${subjectKey}', this.value)"
+                                    title="Введите процент выполнения заданий в СДО"
+                                >
+                                <span>%</span>
+                            </span>
+                        </div>
+                        <div class="progress-bar-bg" title="Белая черта — порог 75% в СДО">
+                            <div class="threshold-marker" style="left: 75%;"></div>
+                            <div class="progress-bar-fill ${sdoFillClass}" style="width: ${sdoBarWidth}%"></div>
+                        </div>
+                    </div>
+
+                    <div class="metric-row">
+                        <div class="metric-header">
+                            <span>Баллы (порог автомата: 40)</span>
+                            <span><strong>${points.toFixed(1)} б.</strong></span>
+                        </div>
+                        <div class="progress-bar-bg" title="Белая черта — порог 40 баллов для автомата">
+                            <div class="threshold-marker" style="left: 40%;"></div>
+                            <div class="progress-bar-fill ${pointsFillClass}" style="width: ${pointsBarWidth}%"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="card-footer">
+                    <div class="footer-line">${admitDetailHtml}</div>
+                    <div class="footer-line">${autoDetailHtml}</div>
+                </div>
+            `;
+            grid.appendChild(card);
+        });
+
+        document.getElementById('admittedCount').textContent = `${admittedTotal} / ${data.subjects.length}`;
+        document.getElementById('autoCount').textContent = `${autoTotal} / ${data.subjects.length}`;
+    }
+
+    function logout() {
+        document.getElementById('dashboardScreen').style.display = 'none';
+        document.getElementById('logoutBtn').style.display = 'none';
+        document.getElementById('toggleJsonHeaderBtn').style.display = 'none';
+        document.getElementById('authScreen').style.display = 'block';
+        document.getElementById('passwordInput').value = '';
+    }
+
+    window.addEventListener("DOMContentLoaded", () => {
+        try {
+            const saved = localStorage.getItem(STORAGE_DATA_KEY);
+            if (saved) {
+                const parsed = JSON.parse(saved);
+                if (parsed && Array.isArray(parsed.subjects) && parsed.subjects.length > 0) {
+                    renderDashboard(parsed);
+                }
+            }
+        } catch (e) {}
+    });
+</script>
+
+</body>
+</html>
